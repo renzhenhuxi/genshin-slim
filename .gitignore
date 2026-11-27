@@ -1,0 +1,15 @@
+﻿# 运行产物
+清理日志_*.txt
+原神瘦身.ini
+_wt
+# 编译中间物
+*.pdb
+*.obj
+# 系统
+Thumbs.db
+desktop.ini
+# 构建中间物
+installer/原神瘦身.exe
+installer/使用说明.txt
+installer/校验值.txt
+/原神瘦身.exe
