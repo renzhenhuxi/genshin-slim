@@ -16,7 +16,7 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("原神瘦身")]
 [assembly: System.Reflection.AssemblyDescription("清理原神 PC 客户端冗余文件（非官方工具）")]
 [assembly: System.Reflection.AssemblyProduct("原神瘦身")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.9.0.0")]
 [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
 
 namespace GenshinSlim
@@ -99,6 +99,301 @@ namespace GenshinSlim
         public List<string> GirlFiles = new List<string>();
         public long BoyBytes;
         public long GirlBytes;
+        public List<string> CommonFiles = new List<string>();
+        public long CommonBytes;
+        public int PlaceholderCount;
+        public long PlaceholderBytes;
+    }
+
+    // ============================================================== 程序数据目录
+    static class AppEnv
+    {
+        // 优先 exe 同目录（绿色版），写不进去（装在 Program Files）就退到 LocalAppData
+        public static string DataDir()
+        {
+            try
+            {
+                string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+                string t = Path.Combine(exeDir, ".wt");
+                File.WriteAllBytes(t, new byte[0]);
+                File.Delete(t);
+                return exeDir;
+            }
+            catch { }
+            string p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "原神瘦身");
+            try { Directory.CreateDirectory(p); } catch { }
+            return p;
+        }
+    }
+
+    // ============================================================== 防重下占位
+    // 为被删掉的过场动画(.usm) / 语音包(.pck) 建 NTFS 稀疏占位文件：
+    // 名字、逻辑大小都和资源清单一致，实际占 0 字节，让游戏启动/更新校验时认为文件还在。
+    static class Placeholders
+    {
+        public const int FSCTL_SET_SPARSE = 0x000900C4;
+        const uint GENERIC_WRITE = 0x40000000;
+        const uint CREATE_ALWAYS = 2;
+        const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+        const uint FILE_BEGIN = 0;
+        static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+            IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(IntPtr hDevice, uint dwIoControlCode, IntPtr lpInBuffer, uint nInBufferSize,
+            IntPtr lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetFilePointerEx(IntPtr hFile, long liDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetEndOfFile(IntPtr hFile);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern uint GetCompressedFileSizeW(string lpFileName, out uint lpFileSizeHigh);
+
+        public class MakeResult
+        {
+            public int Created;
+            public int Failed;
+            public int Skipped;
+            public long LogicalBytes;
+        }
+        public class RemoveResult
+        {
+            public int Removed;
+            public int Skipped;
+            public int Failed;
+        }
+
+        public static bool IsSparse(string path)
+        {
+            try { return (File.GetAttributes(path) & (FileAttributes)0x200) != 0; }
+            catch { return false; }
+        }
+
+        // 真实占盘大小：稀疏文件用 GetCompressedFileSize 取实际分配，普通文件就是文件大小
+        public static long RealSize(string path)
+        {
+            try
+            {
+                if ((File.GetAttributes(path) & (FileAttributes)0x200) != 0)
+                {
+                    uint hi;
+                    uint lo = GetCompressedFileSizeW(path, out hi);
+                    if (lo != 0xFFFFFFFF || Marshal.GetLastWin32Error() == 0)
+                        return ((long)hi << 32) | lo;
+                }
+                return new FileInfo(path).Length;
+            }
+            catch { }
+            try { return new FileInfo(path).Length; } catch { return 0; }
+        }
+
+        public static void MakeSparse(string path, long size)
+        {
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            IntPtr h = CreateFileW(path, GENERIC_WRITE, 0, IntPtr.Zero, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (h == INVALID_HANDLE_VALUE || h == IntPtr.Zero)
+                throw new IOException("CreateFileW failed: " + Marshal.GetLastWin32Error());
+            try
+            {
+                uint ret;
+                if (!DeviceIoControl(h, FSCTL_SET_SPARSE, IntPtr.Zero, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero))
+                    throw new IOException("FSCTL_SET_SPARSE failed: " + Marshal.GetLastWin32Error());
+                long np;
+                if (!SetFilePointerEx(h, size, out np, FILE_BEGIN))
+                    throw new IOException("SetFilePointerEx failed: " + Marshal.GetLastWin32Error());
+                if (!SetEndOfFile(h))
+                    throw new IOException("SetEndOfFile failed: " + Marshal.GetLastWin32Error());
+            }
+            finally { CloseHandle(h); }
+        }
+
+        static string TargetPath(string sa, string remoteName)
+        {
+            if (string.IsNullOrEmpty(remoteName)) return null;
+            string rn = remoteName.Replace('\\', '/');
+            if (rn.IndexOf("..", StringComparison.Ordinal) >= 0) return null;
+            string ext = Path.GetExtension(rn).ToLowerInvariant();
+            if (ext == ".usm" && rn.StartsWith("StandaloneWindows64/", StringComparison.OrdinalIgnoreCase))
+                return Path.Combine(sa, "VideoAssets", rn.Replace('/', '\\'));
+            if (ext == ".pck")
+                return Path.Combine(sa, "AudioAssets", rn.Replace('/', '\\'));
+            return null;
+        }
+
+        // 读 res_versions_streaming：只收能映射到 .usm / .pck 的条目 → (本地完整路径, 清单大小)
+        public static Dictionary<string, long> LoadManifestMap(string dataDir)
+        {
+            Dictionary<string, long> map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(dataDir)) return map;
+            string sa = Path.Combine(dataDir, "StreamingAssets");
+            string manifest = Path.Combine(sa, "res_versions_streaming");
+            if (!File.Exists(manifest)) return map;
+            Regex reName = new Regex("\"remoteName\"\\s*:\\s*\"([^\"]+)\"");
+            Regex reSize = new Regex("\"fileSize\"\\s*:\\s*(\\d+)");
+            try
+            {
+                using (FileStream fs = new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                {
+                    string line;
+                    while ((line = sr.ReadLine()) != null)
+                    {
+                        Match mn = reName.Match(line);
+                        if (!mn.Success) continue;
+                        Match ms = reSize.Match(line);
+                        if (!ms.Success) continue;
+                        long size;
+                        if (!long.TryParse(ms.Groups[1].Value, out size)) continue;
+                        string p = TargetPath(sa, mn.Groups[1].Value);
+                        if (p != null) map[p] = size;
+                    }
+                }
+            }
+            catch { }
+            return map;
+        }
+
+        static string RecordPath()
+        {
+            return Path.Combine(AppEnv.DataDir(), "占位记录.json");
+        }
+
+        public static Dictionary<string, long> LoadRecord()
+        {
+            Dictionary<string, long> rec = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                string f = RecordPath();
+                if (!File.Exists(f)) return rec;
+                string txt = File.ReadAllText(f, Encoding.UTF8);
+                foreach (Match m in Regex.Matches(txt, "\"((?:\\\\.|[^\"\\\\])*)\"\\s*:\\s*(\\d+)"))
+                {
+                    long sz;
+                    if (!long.TryParse(m.Groups[2].Value, out sz)) continue;
+                    try { rec[Regex.Unescape(m.Groups[1].Value)] = sz; } catch { }
+                }
+            }
+            catch { }
+            return rec;
+        }
+
+        public static void SaveRecord(Dictionary<string, long> rec)
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.Append("{\n");
+                int i = 0;
+                foreach (KeyValuePair<string, long> kv in rec)
+                {
+                    sb.Append("  \"").Append(kv.Key.Replace("\\", "\\\\").Replace("\"", "\\\"")).Append("\": ").Append(kv.Value);
+                    if (++i < rec.Count) sb.Append(",");
+                    sb.Append("\n");
+                }
+                sb.Append("}\n");
+                File.WriteAllText(RecordPath(), sb.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // 清理后调用：只为「确实已被删除 + 在清单里」的文件建占位
+        public static MakeResult CreateForDeleted(string dataDir, List<string> deletedFiles)
+        {
+            MakeResult r = new MakeResult();
+            if (string.IsNullOrEmpty(dataDir) || deletedFiles == null || deletedFiles.Count == 0) return r;
+            Dictionary<string, long> map = LoadManifestMap(dataDir);
+            if (map.Count == 0) return r;
+            Dictionary<string, long> rec = LoadRecord();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string f in deletedFiles)
+            {
+                string full;
+                try { full = Path.GetFullPath(f); } catch { continue; }
+                if (!seen.Add(full)) continue;
+                long size;
+                if (!map.TryGetValue(full, out size)) { r.Skipped++; continue; }
+                if (File.Exists(full)) continue;
+                try
+                {
+                    MakeSparse(full, size);
+                    rec[full] = size;
+                    r.Created++;
+                    r.LogicalBytes += size;
+                }
+                catch { r.Failed++; }
+            }
+            if (r.Created > 0) SaveRecord(rec);
+            return r;
+        }
+
+        // 当前生效的占位数：存在 + 稀疏 + 大小和清单/记录一致
+        public static int Scan(string dataDir, out long logicalBytes)
+        {
+            logicalBytes = 0;
+            HashSet<string> hit = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, long> map = LoadManifestMap(dataDir);
+            Dictionary<string, long> rec = LoadRecord();
+            foreach (KeyValuePair<string, long> kv in map)
+            {
+                if (hit.Contains(kv.Key) || !File.Exists(kv.Key) || !IsSparse(kv.Key)) continue;
+                long len;
+                try { len = new FileInfo(kv.Key).Length; } catch { continue; }
+                if (len != kv.Value) continue;
+                hit.Add(kv.Key); logicalBytes += len;
+            }
+            foreach (KeyValuePair<string, long> kv in rec)
+            {
+                if (hit.Contains(kv.Key) || !File.Exists(kv.Key) || !IsSparse(kv.Key)) continue;
+                long len;
+                try { len = new FileInfo(kv.Key).Length; } catch { continue; }
+                if (len != kv.Value) continue;
+                hit.Add(kv.Key); logicalBytes += len;
+            }
+            return hit.Count;
+        }
+
+        // 清除占位（回滚）：只删「仍是稀疏且大小匹配」的空壳，绝不动真实文件
+        public static RemoveResult RemoveAll(string dataDir)
+        {
+            RemoveResult r = new RemoveResult();
+            Dictionary<string, long> map = LoadManifestMap(dataDir);
+            Dictionary<string, long> rec = LoadRecord();
+            HashSet<string> handled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (KeyValuePair<string, long> kv in rec)
+            {
+                string p = kv.Key;
+                handled.Add(p);
+                if (!File.Exists(p)) continue;
+                if (!IsSparse(p)) { r.Skipped++; continue; }
+                long len = 0;
+                try { len = new FileInfo(p).Length; } catch { }
+                if (len != kv.Value) { r.Skipped++; continue; }
+                try { File.SetAttributes(p, FileAttributes.Normal); File.Delete(p); r.Removed++; }
+                catch { r.Failed++; }
+            }
+            foreach (KeyValuePair<string, long> kv in map)
+            {
+                string p = kv.Key;
+                if (handled.Contains(p)) continue;
+                if (!File.Exists(p) || !IsSparse(p)) continue;
+                long len = 0;
+                try { len = new FileInfo(p).Length; } catch { continue; }
+                if (len != kv.Value) continue;
+                try { File.SetAttributes(p, FileAttributes.Normal); File.Delete(p); r.Removed++; handled.Add(p); }
+                catch { r.Failed++; handled.Add(p); }
+            }
+            Dictionary<string, long> keep = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, long> kv in rec)
+                if (File.Exists(kv.Key)) keep[kv.Key] = kv.Value;
+            if (rec.Count > 0) SaveRecord(keep);
+            return r;
+        }
     }
 
     static class Logger
@@ -183,7 +478,15 @@ namespace GenshinSlim
                     try
                     {
                         foreach (string sub2 in Directory.GetDirectories(sub))
+                        {
                             if (IsGameRoot(sub2)) return sub2;
+                            try
+                            {
+                                foreach (string sub3 in Directory.GetDirectories(sub2))
+                                    if (IsGameRoot(sub3)) return sub3;
+                            }
+                            catch { }
+                        }
                     }
                     catch { }
                 }
@@ -223,7 +526,10 @@ namespace GenshinSlim
                                     if (dn == null) continue;
                                     string s = dn.ToString();
                                     if (s.IndexOf("原神", StringComparison.Ordinal) < 0
-                                        && s.IndexOf("Genshin", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                        && s.IndexOf("Genshin", StringComparison.OrdinalIgnoreCase) < 0
+                                        && s.IndexOf("米哈游", StringComparison.Ordinal) < 0
+                                        && s.IndexOf("miHoYo", StringComparison.OrdinalIgnoreCase) < 0
+                                        && s.IndexOf("HoYoPlay", StringComparison.OrdinalIgnoreCase) < 0) continue;
                                     object loc = sk.GetValue("InstallLocation");
                                     if (loc == null) continue;
                                     string l = loc.ToString();
@@ -234,6 +540,8 @@ namespace GenshinSlim
                                     Add(cands, Path.Combine(l, @"games\Genshin Impact"));
                                     Add(cands, Path.Combine(l, "Genshin Impact"));
                                     Add(cands, Path.Combine(l, @"Genshin Impact\Genshin Impact Game"));
+                                    Add(cands, Path.Combine(l, @"HoYoPlay\games\Genshin Impact Game"));
+                                    Add(cands, Path.Combine(l, @"miHoYo Launcher\games\Genshin Impact Game"));
                                 }
                             }
                         }
@@ -251,9 +559,11 @@ namespace GenshinSlim
             {
                 foreach (DriveInfo di in DriveInfo.GetDrives())
                 {
-                    if (di.DriveType != DriveType.Fixed || !di.IsReady) continue;
+                    if (!di.IsReady) continue;
+                    if (di.DriveType != DriveType.Fixed && di.DriveType != DriveType.Removable) continue;
                     string r = di.RootDirectory.FullName;
                     Add(cands, Path.Combine(r, @"miHoYo Launcher\games\Genshin Impact Game"));
+                    Add(cands, Path.Combine(r, @"HoYoPlay\games\Genshin Impact Game"));
                     Add(cands, Path.Combine(r, @"games\Genshin Impact Game"));
                     Add(cands, Path.Combine(r, "Genshin Impact Game"));
                     Add(cands, Path.Combine(r, @"Genshin Impact\Genshin Impact Game"));
@@ -264,12 +574,13 @@ namespace GenshinSlim
 
             foreach (string c in cands) if (IsGameRoot(c)) return c;
 
-            // 兜底：固定盘 3 层目录内找 Genshin Impact Game
+            // 兜底：盘里 5 层目录内按「游戏本体签名」找（不看文件夹名，装在哪都认）
             try
             {
                 foreach (DriveInfo di in DriveInfo.GetDrives())
                 {
-                    if (di.DriveType != DriveType.Fixed || !di.IsReady) continue;
+                    if (!di.IsReady) continue;
+                    if (di.DriveType != DriveType.Fixed && di.DriveType != DriveType.Removable) continue;
                     string hit = DeepFind(di.RootDirectory.FullName, 0);
                     if (hit != null) return hit;
                 }
@@ -290,7 +601,7 @@ namespace GenshinSlim
 
         static string DeepFind(string dir, int depth)
         {
-            if (depth > 4) return null;
+            if (depth > 5) return null;
             try
             {
                 foreach (string sub in Directory.GetDirectories(dir))
@@ -314,7 +625,7 @@ namespace GenshinSlim
             {
                 if (File.Exists(path))
                 {
-                    bytes = new FileInfo(path).Length; count = 1; return;
+                    bytes = Placeholders.RealSize(path); count = 1; return;
                 }
                 if (!Directory.Exists(path)) return;
                 Stack<string> stack = new Stack<string>();
@@ -326,7 +637,7 @@ namespace GenshinSlim
                     {
                         foreach (string f in Directory.GetFiles(d))
                         {
-                            try { bytes += new FileInfo(f).Length; count++; } catch { }
+                            try { bytes += Placeholders.RealSize(f); count++; } catch { }
                         }
                         foreach (string s in Directory.GetDirectories(d)) stack.Push(s);
                     }
@@ -337,6 +648,28 @@ namespace GenshinSlim
         }
 
         // 判定“清单外的残留块”。宁可判不出，不许判错：任何一步异常都返回 false，由上层跳过该项。
+        // 清单解析：老版本是 JSON（"remoteName":"..."），修复后新出现的 cache_versions_* 是纯文本路径表
+        // （一行一个 AssetBundles/blocks/xx/xxxx.blk）。两种都认，返回解析到的条目数。
+        static int LoadManifestNames(string file, HashSet<string> into)
+        {
+            int got = 0;
+            Regex reJson = new Regex("\"remoteName\"\\s*:\\s*\"([^\"]+)\"");
+            Regex rePath = new Regex(@"AssetBundles/(blocks/[0-9a-zA-Z_\-/]+\.blk)");
+            using (FileStream fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    Match mj = reJson.Match(line);
+                    if (mj.Success) { got++; into.Add(mj.Groups[1].Value); continue; }
+                    Match mp = rePath.Match(line);
+                    if (mp.Success) { got++; into.Add(mp.Groups[1].Value); }
+                }
+            }
+            return got;
+        }
+
         static bool GetOrphanBlocks(string sa, string per, List<string> files, out long bytes, out int count, out string note)
         {
             files.Clear(); bytes = 0; count = 0; note = "";
@@ -362,26 +695,14 @@ namespace GenshinSlim
             if (manifests.Count < 2) { note = "只找到 " + manifests.Count + " 个清单，数量不足，已跳过残留块清理"; return false; }
 
             HashSet<string> known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            Regex re = new Regex("\"remoteName\"\\s*:\\s*\"([^\"]+)\"");
             int resFiles = 0, dataFiles = 0;
             foreach (string m in manifests)
             {
-                int got = 0;
                 string nm = Path.GetFileName(m).ToLowerInvariant();
-                bool mustParse = nm.Contains("versions");
-                try
-                {
-                    using (FileStream fs = new FileStream(m, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
-                    {
-                        string line;
-                        while ((line = sr.ReadLine()) != null)
-                        {
-                            Match mm = re.Match(line);
-                            if (mm.Success) { known.Add(mm.Groups[1].Value); got++; }
-                        }
-                    }
-                }
+                // 只有 data / res / silence 这三类清单是不可缺的，其余（cache_versions、*_remote 等）解析不出来就忽略
+                bool mustParse = nm.Contains("versions") && (nm.Contains("data") || nm.Contains("res") || nm.Contains("silence"));
+                int got = 0;
+                try { got = Scanner.LoadManifestNames(m, known); }
                 catch
                 {
                     if (mustParse) { note = "清单读取失败（" + Path.GetFileName(m) + "），已跳过残留块清理"; return false; }
@@ -389,7 +710,6 @@ namespace GenshinSlim
                 }
                 if (got == 0)
                 {
-                    // 非 versions 类清单（catalog / manifest 等）格式不同，解析不出就忽略，不影响判定
                     if (mustParse) { note = "清单无法解析（" + Path.GetFileName(m) + "），已跳过残留块清理"; return false; }
                     continue;
                 }
@@ -423,7 +743,7 @@ namespace GenshinSlim
                 if (!known.Contains("blocks/" + rel))
                 {
                     files.Add(f);
-                    try { bytes += new FileInfo(f).Length; } catch { }
+                    try { bytes += Placeholders.RealSize(f); } catch { }
                     count++;
                 }
             }
@@ -439,6 +759,89 @@ namespace GenshinSlim
 
             note = string.Format("清单 {0} 个，块覆盖率 {1:P1}，清单外块 {2} 个", manifests.Count, cover, count);
             return true;
+        }
+
+        // 持久化缓存目录（Persistent\AssetBundles）里可以安全清掉的块：
+        // 只挑「清单已不再引用」且「StreamingAssets 主目录还有同名备份」的 blocks/*.blk。
+        // 这个目录存的是热更新与按需下载资源（卡池、活动、当期立绘等），整目录删会让界面加载失败。
+        public static bool GetStalePersistFiles(string sa, string per, List<string> files, out long bytes, out int count, out string note)
+        {
+            files.Clear(); bytes = 0; count = 0; note = "";
+            string persistDir = Path.Combine(per, "AssetBundles");
+            if (!Directory.Exists(persistDir)) { note = "没有持久化缓存目录，已跳过"; return false; }
+
+            HashSet<string> keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int parsed = 0;
+            try
+            {
+                foreach (string m in Directory.GetFiles(per))
+                {
+                    string nm = Path.GetFileName(m).ToLowerInvariant();
+                    if (!nm.Contains("versions")) continue;
+                    int got = Scanner.LoadManifestNames(m, keep);
+                    if (got > 0) parsed++;
+                }
+            }
+            catch { note = "持久化清单读取失败，已跳过"; return false; }
+            if (parsed < 2 || keep.Count == 0) { note = "持久化清单不完整，已跳过"; return false; }
+
+            string blockRoot = Path.Combine(persistDir, "blocks");
+            string fallbackRoot = Path.Combine(sa, @"AssetBundles\blocks");
+            string[] all;
+            try { all = Directory.GetFiles(blockRoot, "*", SearchOption.AllDirectories); }
+            catch { note = "缓存块目录不可读，已跳过"; return false; }
+            foreach (string f in all)
+            {
+                string rel = f.Substring(persistDir.Length).TrimStart('\\', '/').Replace('\\', '/');
+                if (!rel.StartsWith("blocks/", StringComparison.OrdinalIgnoreCase)) continue;
+                if (keep.Contains(rel)) continue;                                              // 清单仍在引用 → 保留
+                if (!File.Exists(Path.Combine(fallbackRoot, rel.Substring(7)))) continue;       // 主目录没有同名备份 → 保留
+                files.Add(f);
+                try { bytes += Placeholders.RealSize(f); } catch { }
+                count++;
+            }
+            if (count == 0) { note = "缓存里没有可清理的旧块"; return false; }
+            note = string.Format("缓存块 {0} 个，其中清单已不再引用且主目录有备份 {1} 个", all.Length, count);
+            return true;
+        }
+
+        // 自检：资源清单（res）点名、但主目录与持久化缓存里都找不到的块数量
+        public static int CountMissingResBlocks(string sa, string per, out int total)
+        {
+            total = 0;
+            HashSet<string> refs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Regex re = new Regex("\"remoteName\"\\s*:\\s*\"([^\"]+)\"");
+            string[] lists = new string[] { Path.Combine(sa, "res_versions_streaming"), Path.Combine(per, "res_versions_persist") };
+            foreach (string m in lists)
+            {
+                if (!File.Exists(m)) continue;
+                try
+                {
+                    using (FileStream fs = new FileStream(m, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                    {
+                        string line;
+                        while ((line = sr.ReadLine()) != null)
+                        {
+                            Match mm = re.Match(line);
+                            if (mm.Success && mm.Groups[1].Value.StartsWith("blocks/", StringComparison.OrdinalIgnoreCase))
+                                refs.Add(mm.Groups[1].Value);
+                        }
+                    }
+                }
+                catch { }
+            }
+            string mainRoot = Path.Combine(sa, @"AssetBundles\blocks");
+            string cacheRoot = Path.Combine(per, @"AssetBundles\blocks");
+            int miss = 0;
+            foreach (string r in refs)
+            {
+                total++;
+                string tail = r.Substring(7);
+                if (File.Exists(Path.Combine(mainRoot, tail)) || File.Exists(Path.Combine(cacheRoot, tail))) continue;
+                miss++;
+            }
+            return miss;
         }
 
         public static ScanResult Scan(string root)
@@ -457,50 +860,33 @@ namespace GenshinSlim
             string sa = Path.Combine(data, "StreamingAssets");
             string per = Path.Combine(data, "Persistent");
 
-            // 1 旧版本残留资源块（先做全清单交叉校验，校验不过就不显示这一项）
+            // 1 「其他」：所有一定能删、删了不影响游戏的零碎，默认全勾
+            long otB = 0; int otC = 0;
+            List<string> otTargets = new List<string>();
+            List<string> otParts = new List<string>();
+
+            // 1.1 旧版本残留资源块（先做全清单交叉校验，校验不过就一个都不动）
             List<string> orphans = new List<string>();
             long ob; int oc; string onote;
             bool orphanSafe = Scanner.GetOrphanBlocks(sa, per, orphans, out ob, out oc, out onote);
             res.SafetyNote = onote;
-            if (orphanSafe && ob > 0)
+            if (orphanSafe && orphans.Count > 0)
             {
-                Item it = new Item();
-                it.Key = "orphan"; it.Title = "旧版本残留资源块";
-                it.Desc = string.Format("{0} 个 .blk，所有清单都不再引用；删除时先移入隔离区，可回退", oc);
-                it.Bytes = ob; it.Count = oc; it.DefaultChecked = true;
-                it.Targets.AddRange(orphans);
-                res.Items.Add(it);
+                otTargets.AddRange(orphans); otB += ob; otC += oc;
+                otParts.Add(string.Format("残留块 {0} 个", oc));
             }
 
-            // 2 更新下载缓存块
-            string persist = Path.Combine(per, "AssetBundles");
-            long pb; int pc;
-            Measure(persist, out pb, out pc);
-            if (pb > 0)
+            // 1.2 更新缓存里的旧块（只清清单不再引用、且主目录有同名备份的）
+            List<string> staleCache = new List<string>();
+            long pb; int pc; string pnote;
+            bool persistSafe = Scanner.GetStalePersistFiles(sa, per, staleCache, out pb, out pc, out pnote);
+            if (persistSafe && staleCache.Count > 0)
             {
-                Item it = new Item();
-                it.Key = "persist"; it.Title = "更新下载缓存块";
-                it.Desc = "历次更新下载的临时块，删后不影响游玩，下次更新可能重下少量数据";
-                it.Bytes = pb; it.Count = pc; it.DefaultChecked = true;
-                it.Targets.Add(persist);
-                res.Items.Add(it);
+                otTargets.AddRange(staleCache); otB += pb; otC += pc;
+                otParts.Add(string.Format("缓存旧块 {0} 个", pc));
             }
 
-            // 3 UGC 编辑器资源
-            string beyond = Path.Combine(root, @"BeyondAssets\BeyondAssistEditor");
-            long bb; int bc;
-            Measure(beyond, out bb, out bc);
-            if (bb > 0)
-            {
-                Item it = new Item();
-                it.Key = "beyond"; it.Title = "千星奇域 UGC 编辑器资源";
-                it.Desc = "不玩「千星奇域」创作模式可以删，进该模式时可能重新下载";
-                it.Bytes = bb; it.Count = bc; it.DefaultChecked = true;
-                it.Targets.Add(beyond);
-                res.Items.Add(it);
-            }
-
-            // 4 旧版网页缓存（保留最新一个）
+            // 1.3 启动器旧版网页缓存（保留最新一个）
             string wc = Path.Combine(data, "webCaches");
             try
             {
@@ -511,29 +897,24 @@ namespace GenshinSlim
                     {
                         DirectoryInfo[] ordered = dirs.OrderByDescending(d => d.LastWriteTime).ToArray();
                         long sum = 0; int cnt = 0;
-                        List<string> olds = new List<string>();
                         for (int i = 1; i < ordered.Length; i++)
                         {
                             long b; int c;
                             Measure(ordered[i].FullName, out b, out c);
                             sum += b; cnt += c;
-                            olds.Add(ordered[i].FullName);
+                            otTargets.Add(ordered[i].FullName);
                         }
-                        if (sum > 0)
+                        if (cnt > 0)
                         {
-                            Item it = new Item();
-                            it.Key = "webcache"; it.Title = "启动器旧版网页缓存";
-                            it.Desc = string.Format("保留当前版本，删除旧版本目录（{0} 个）", olds.Count);
-                            it.Bytes = sum; it.Count = cnt; it.DefaultChecked = true;
-                            it.Targets.AddRange(olds);
-                            res.Items.Add(it);
+                            otB += sum; otC += cnt;
+                            otParts.Add(string.Format("旧网页缓存 {0} 个", ordered.Length - 1));
                         }
                     }
                 }
             }
             catch { }
 
-            // 5 VC 运行库安装包
+            // 1.4 VC 运行库安装包（系统里已装，这个只是备份）
             try
             {
                 string launcherRoot = Path.GetDirectoryName(root);
@@ -546,58 +927,192 @@ namespace GenshinSlim
                     Measure(vc, out vb, out vc2);
                     if (vb > 0)
                     {
-                        Item it = new Item();
-                        it.Key = "vcredist"; it.Title = "VC++ 运行库安装包";
-                        it.Desc = "系统里已装好运行库，这个安装包只是备份文件";
-                        it.Bytes = vb; it.Count = 1; it.DefaultChecked = true;
-                        it.Targets.Add(vc);
-                        res.Items.Add(it);
+                        otTargets.Add(vc); otB += vb; otC++;
+                        otParts.Add("运行库安装包");
                     }
                 }
             }
             catch { }
 
-            // 6 游戏截图
-            string shot = Path.Combine(root, "ScreenShot");
-            long sb; int sc;
-            Measure(shot, out sb, out sc);
-            if (sb > 0)
+            // 1.5 下载分块残留 chunk
+            try
+            {
+                string chunk = Path.Combine(root, "chunk");
+                if (Directory.Exists(chunk))
+                {
+                    long b; int c;
+                    Measure(chunk, out b, out c);
+                    otTargets.Add(chunk); otB += b; otC += c;
+                    if (c > 0) otParts.Add("下载残留");
+                }
+            }
+            catch { }
+
+            // 1.6 无用日志
+            int lgCount = 0;
+            foreach (string lg in new string[] { Path.Combine(root, "upload_err.log"), Path.Combine(root, "ReShade.log") })
+            {
+                try
+                {
+                    if (!File.Exists(lg)) continue;
+                    otTargets.Add(lg); otB += new FileInfo(lg).Length; otC++;
+                    lgCount++;
+                }
+                catch { }
+            }
+            if (lgCount > 0) otParts.Add(lgCount + " 个日志");
+
             {
                 Item it = new Item();
-                it.Key = "shot"; it.Title = "游戏截图（你自己的文件）";
-                it.Desc = string.Format("{0} 张图片，删了不可恢复，建议先自己看一眼", sc);
-                it.Bytes = sb; it.Count = sc; it.DefaultChecked = false;
-                it.Targets.Add(shot);
+                it.Key = "other"; it.Title = "其他（一定能删）";
+                it.Desc = otC > 0
+                    ? ("无害零碎：" + string.Join("、", otParts.ToArray()))
+                    : "残留块/旧缓存/下载残留/日志，目前都是 0";
+                it.Bytes = otB; it.Count = otC; it.DefaultChecked = true;
+                it.Targets.AddRange(otTargets);
                 res.Items.Add(it);
             }
 
-            // 7 UGC 语音音效
-            string ugc = Path.Combine(sa, @"AudioAssets\BeyondUGC");
-            long ub; int uc;
-            Measure(ugc, out ub, out uc);
-            if (ub > 0)
+            // 2 千星奇域：能单独切出来的东西全部收齐（BeyondAssets + BeyondUGC 语音 + Beyond CG + 版本标记）
+            long bb = 0; int bc = 0;
+            List<string> beyondPaths = new List<string>();
+            string beyondDir = Path.Combine(root, "BeyondAssets");
+            if (Directory.Exists(beyondDir))
+            {
+                long b0; int c0;
+                Measure(beyondDir, out b0, out c0);
+                bb += b0; bc += c0;
+                beyondPaths.Add(beyondDir);
+            }
+            foreach (string d in new string[] { Path.Combine(sa, @"AudioAssets\BeyondUGC"), Path.Combine(per, @"AudioAssets\BeyondUGC") })
+            {
+                if (!Directory.Exists(d)) continue;
+                long b1; int c1;
+                Measure(d, out b1, out c1);
+                if (c1 == 0) continue;
+                bb += b1; bc += c1;
+                beyondPaths.Add(d);
+            }
+            try
+            {
+                string vd = Path.Combine(sa, @"VideoAssets\StandaloneWindows64");
+                if (Directory.Exists(vd))
+                {
+                    foreach (string f in Directory.GetFiles(vd, "Cs_Beyond*.usm"))
+                    {
+                        long l = 0; try { l = Placeholders.RealSize(f); } catch { }
+                        bb += l; bc++;
+                        beyondPaths.Add(f);
+                    }
+                }
+            }
+            catch { }
+            string pkgVer = Path.Combine(root, "beyond_pkg_version");
+            if (File.Exists(pkgVer))
+            {
+                long l = 0; try { l = new FileInfo(pkgVer).Length; } catch { }
+                bb += l; bc++;
+                beyondPaths.Add(pkgVer);
+            }
             {
                 Item it = new Item();
-                it.Key = "ugcaudio"; it.Title = "千星奇域 UGC 语音音效";
-                it.Desc = "不玩 UGC 模式可删，该模式内会没声音或重新下载";
-                it.Bytes = ub; it.Count = uc; it.DefaultChecked = false;
-                it.Targets.Add(ugc);
+                it.Key = "beyond"; it.Title = "千星奇域 全部资源";
+                it.Desc = bb > 0
+                    ? "UGC 语音 + 千星域 CG + 版本标记，不玩该模式可整块删"
+                    : "当前没有可切出的千星奇域文件";
+                it.Bytes = bb; it.Count = bc; it.DefaultChecked = bb > 0;
+                it.Targets.AddRange(beyondPaths);
                 res.Items.Add(it);
             }
 
-            // 8 音游活动音频
+            // 3 非当前语言的语音包（当前语种整目录保留）
+            string audioRoot = Path.Combine(sa, "AudioAssets");
+            string curLang = "chinese";
+            try
+            {
+                string langFile = Path.Combine(per, "audio_lang_14");
+                if (File.Exists(langFile))
+                {
+                    string t = File.ReadAllText(langFile).Trim().ToLowerInvariant();
+                    if (t.Length > 0) curLang = t.Split('\n')[0].Trim();
+                }
+            }
+            catch { }
+            long lpBytes = 0; int lpCount = 0;
+            List<string> langDirs = new List<string>();
+            try
+            {
+                if (Directory.Exists(audioRoot))
+                {
+                    foreach (string d in Directory.GetDirectories(audioRoot))
+                    {
+                        string dn = Path.GetFileName(d).ToLowerInvariant();
+                        if (dn == "chinese" || dn == curLang) continue;
+                        if (dn.StartsWith("music") || dn == "beyondugc") continue;
+                        int pck = 0;
+                        try { pck = Directory.GetFiles(d, "*.pck", SearchOption.AllDirectories).Length; } catch { }
+                        if (pck == 0) continue;
+                        long b; int c;
+                        Measure(d, out b, out c);
+                        lpBytes += b; lpCount += c;
+                        langDirs.Add(d);
+                    }
+                }
+            }
+            catch { }
+            {
+                Item it = new Item();
+                it.Key = "langpack"; it.Title = "非当前语言的语音包";
+                it.Desc = "英/日/韩等语种配音，删了对应语种没声音；切语种时启动器会重新下载";
+                it.Bytes = lpBytes; it.Count = lpCount; it.DefaultChecked = false;
+                it.Targets.AddRange(langDirs);
+                res.Items.Add(it);
+            }
+
+            // 4 音游活动音频
             string mg = Path.Combine(sa, @"AudioAssets\MusicGame");
             long mb; int mc;
             Measure(mg, out mb, out mc);
-            if (mb > 0)
             {
                 Item it = new Item();
                 it.Key = "musicgame"; it.Title = "音游活动专用音频";
                 it.Desc = "只影响音游小游戏活动，相关活动内会没声音";
                 it.Bytes = mb; it.Count = mc; it.DefaultChecked = false;
-                it.Targets.Add(mg);
+                if (mb > 0) it.Targets.Add(mg);
                 res.Items.Add(it);
             }
+
+            // 5 游戏截图
+            string shot = Path.Combine(root, "ScreenShot");
+            long sb; int sc;
+            Measure(shot, out sb, out sc);
+            {
+                Item it = new Item();
+                it.Key = "shot"; it.Title = "游戏截图（你自己的文件）";
+                it.Desc = string.Format("{0} 张图片，删了不可恢复，建议先自己看一眼", sc);
+                it.Bytes = sb; it.Count = sc; it.DefaultChecked = false;
+                if (sb > 0) it.Targets.Add(shot);
+                res.Items.Add(it);
+            }
+
+            // 6 公共剧情动画（男女主共用，文件名没有 Gender 后缀）→ 收进下面 CG 卡片的勾选项
+            string vdirC = Path.Combine(sa, @"VideoAssets\StandaloneWindows64");
+            try
+            {
+                if (Directory.Exists(vdirC))
+                {
+                    foreach (string f in Directory.GetFiles(vdirC, "Cs_*.usm"))
+                    {
+                        string fn = Path.GetFileName(f);
+                        if (fn.EndsWith("_Boy.usm", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (fn.EndsWith("_Girl.usm", StringComparison.OrdinalIgnoreCase)) continue;
+                        long l = 0; try { l = Placeholders.RealSize(f); } catch { }
+                        res.CommonBytes += l;
+                        res.CommonFiles.Add(f);
+                    }
+                }
+            }
+            catch { }
 
             // 过场 CG 分支
             string vdir = Path.Combine(sa, @"VideoAssets\StandaloneWindows64");
@@ -609,7 +1124,7 @@ namespace GenshinSlim
                     {
                         string name = Path.GetFileName(f);
                         long len = 0;
-                        try { len = new FileInfo(f).Length; } catch { }
+                        try { len = Placeholders.RealSize(f); } catch { }
                         if (name.EndsWith("Boy.usm", StringComparison.OrdinalIgnoreCase))
                         { res.BoyFiles.Add(f); res.BoyBytes += len; }
                         else if (name.EndsWith("Girl.usm", StringComparison.OrdinalIgnoreCase))
@@ -619,6 +1134,13 @@ namespace GenshinSlim
             }
             catch { }
 
+            try
+            {
+                long phb;
+                res.PlaceholderCount = Placeholders.Scan(data, out phb);
+                res.PlaceholderBytes = phb;
+            }
+            catch { }
             return res;
         }
     }
@@ -650,7 +1172,7 @@ namespace GenshinSlim
             bytes = 0;
             try
             {
-                if (File.Exists(path)) { bytes = new FileInfo(path).Length; return; }
+                if (File.Exists(path)) { bytes = Placeholders.RealSize(path); return; }
                 if (!Directory.Exists(path)) return;
                 Stack<string> st = new Stack<string>();
                 st.Push(path);
@@ -659,13 +1181,32 @@ namespace GenshinSlim
                     string d = st.Pop();
                     try
                     {
-                        foreach (string f in Directory.GetFiles(d)) { try { bytes += new FileInfo(f).Length; } catch { } }
+                        foreach (string f in Directory.GetFiles(d)) { try { bytes += Placeholders.RealSize(f); } catch { } }
                         foreach (string s in Directory.GetDirectories(d)) st.Push(s);
                     }
                     catch { }
                 }
             }
             catch { }
+        }
+
+        // 删除前收集路径下的所有文件，删除后用来判断哪些真的没了（好补占位）
+        public static List<string> CollectFiles(List<string> paths)
+        {
+            List<string> list = new List<string>();
+            foreach (string p in paths)
+            {
+                try
+                {
+                    if (File.Exists(p)) list.Add(p);
+                    else if (Directory.Exists(p))
+                    {
+                        foreach (string f in Directory.GetFiles(p, "*", SearchOption.AllDirectories)) list.Add(f);
+                    }
+                }
+                catch { }
+            }
+            return list;
         }
 
         // 移入隔离区而不是直接删除：万一判定有误，还能原样搬回来
@@ -682,7 +1223,7 @@ namespace GenshinSlim
                     string dest = Path.Combine(quarantineDir, rel);
                     string destDir = Path.GetDirectoryName(dest);
                     if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir)) Directory.CreateDirectory(destDir);
-                    long len = 0; try { len = new FileInfo(f).Length; } catch { }
+                    long len = 0; try { len = Placeholders.RealSize(f); } catch { }
                     File.Move(f, dest);
                     moved += len;
                 }
@@ -993,7 +1534,7 @@ namespace GenshinSlim
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Theme.Bg);
+            g.Clear(BackColor);
             Rectangle box = new Rectangle(0, (Height - 18) / 2, 18, 18);
             GraphicsPath bp = Gfx.Round(box, 5);
             if (Checked)
@@ -1133,19 +1674,76 @@ namespace GenshinSlim
 
         CardPanel pathCard;
         Label lblPathCap, lblPath;
-        FlatButton btnDetect, btnBrowse;
+        FlatButton btnDetect, btnBrowse, btnLaunch;
 
         CardPanel listCard;
         Label lblListHeader, lblListHint;
         Panel rowsHost;
+        int scrollY;
 
         CardPanel cgCard;
         Label lblCgHeader;
         RadioRow radKeep, radDelGirl, radDelBoy;
+        SmallCheck chkCommon;
+        long lastCommonBytes;
 
         SmallCheck chkPreview;
         FlatButton btnClean, btnRescan, btnLog;
         Label lblStatus;
+
+        CardPanel phCard;
+        SmallCheck chkPlaceholder;
+        FlatButton btnRemovePlaceholders;
+        Label lblPhStatus;
+
+        // 列表滚动：不用系统滚动条（那两条白条会破坏深色界面），改成滚轮 + 右侧半透明细条
+        void ApplyScroll()
+        {
+            int content = items == null ? 0 : items.Count * RowH;
+            int view = rowsHost.ClientSize.Height;
+            int max = Math.Max(0, content - view);
+            if (scrollY > max) scrollY = max;
+            if (scrollY < 0) scrollY = 0;
+            for (int i = 0; i < rows.Count; i++)
+                rows[i].Location = new Point(0, i * RowH - scrollY);
+            rowsHost.Invalidate();
+        }
+
+        void ScrollRows(int dy)
+        {
+            scrollY += dy;
+            ApplyScroll();
+        }
+
+        void PaintRowsScroll(object sender, PaintEventArgs e)
+        {
+            if (items == null || items.Count == 0) return;
+            int content = items.Count * RowH;
+            int view = rowsHost.ClientSize.Height;
+            if (content <= view) return;
+            int h = Math.Max(40, (int)((view - 6) * (double)view / content));
+            int max = content - view;
+            int y = 3 + (int)((view - 6 - h) * (max <= 0 ? 0.0 : (double)scrollY / max));
+            Rectangle r = new Rectangle(rowsHost.ClientSize.Width - 8, y, 5, h);
+            using (GraphicsPath p = Gfx.Round(r, 2))
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(22, 240, 236, 227)))
+                e.Graphics.FillPath(b, p);
+        }
+
+        class RowsWheel : IMessageFilter
+        {
+            MainForm f;
+            public RowsWheel(MainForm f) { this.f = f; }
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (m.Msg != 0x20A) return false;
+                if (f.rowsHost == null || !f.rowsHost.IsHandleCreated) return false;
+                if (!f.rowsHost.RectangleToScreen(f.rowsHost.ClientRectangle).Contains(Cursor.Position)) return false;
+                int delta = (short)((long)m.WParam >> 16);
+                f.ScrollRows(-delta / 2);
+                return true;
+            }
+        }
 
         public MainForm()
         {
@@ -1162,6 +1760,8 @@ namespace GenshinSlim
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             BuildUi();
+            chkPlaceholder.Checked = LoadPlaceholderPref();
+            chkPlaceholder.Invalidate();
             Load += delegate { ApplyRegion(); StartAutoDetect(); };
             Resize += delegate { ApplyRegion(); };
             KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) Close(); };
@@ -1264,8 +1864,18 @@ namespace GenshinSlim
             lblPath.AutoSize = false;
             lblPath.AutoEllipsis = true;
             lblPath.Location = new Point(18, 25);
-            lblPath.Size = new Size(560, 20);
+            lblPath.Size = new Size(508, 20);
             pathCard.Controls.Add(lblPath);
+
+            btnLaunch = new FlatButton();
+            btnLaunch.Text = "启动原神";
+            btnLaunch.Primary = true;
+            btnLaunch.Size = new Size(104, 32);
+            btnLaunch.Radius = 10;
+            btnLaunch.Location = new Point(852 - 18 - 78 - 8 - 94 - 8 - 104, 12);
+            btnLaunch.Enabled = false;
+            btnLaunch.Click += delegate { LaunchGame(); };
+            pathCard.Controls.Add(btnLaunch);
 
             btnBrowse = new FlatButton();
             btnBrowse.Text = "浏览…";
@@ -1286,7 +1896,7 @@ namespace GenshinSlim
             // 列表卡片
             listCard = new CardPanel();
             listCard.Location = new Point(M, 128);
-            listCard.Size = new Size(852, 452);
+            listCard.Size = new Size(852, 340);
             Controls.Add(listCard);
 
             lblListHeader = new Label();
@@ -1313,14 +1923,17 @@ namespace GenshinSlim
             rowsHost = new Panel();
             rowsHost.BackColor = Theme.Card;
             rowsHost.Location = new Point(8, 34);
-            rowsHost.Size = new Size(836, 404);
-            rowsHost.AutoScroll = true;
+            rowsHost.Size = new Size(836, 302);
+            rowsHost.AutoScroll = false;
+            rowsHost.Paint += PaintRowsScroll;
+            rowsHost.Resize += delegate { ApplyScroll(); };
             listCard.Controls.Add(rowsHost);
+            Application.AddMessageFilter(new RowsWheel(this));
 
             // 过场 CG 卡片
             cgCard = new CardPanel();
-            cgCard.Location = new Point(M, 590);
-            cgCard.Size = new Size(852, 120);
+            cgCard.Location = new Point(M, 478);
+            cgCard.Size = new Size(852, 154);
             Controls.Add(cgCard);
 
             lblCgHeader = new Label();
@@ -1354,6 +1967,49 @@ namespace GenshinSlim
             radDelBoy.Size = new Size(840, 28);
             radDelBoy.StateChanged += delegate { SelectOnly(radDelBoy); };
             cgCard.Controls.Add(radDelBoy);
+
+            chkCommon = new SmallCheck();
+            chkCommon.Text = "同时删除公共剧情动画（男/女主共用）";
+            chkCommon.Location = new Point(6, 116);
+            chkCommon.Size = new Size(840, 30);
+            chkCommon.BackColor = Theme.Card;
+            chkCommon.StateChanged += delegate { UpdateSummary(); };
+            cgCard.Controls.Add(chkCommon);
+
+            // 防重下占位卡片
+            phCard = new CardPanel();
+            phCard.Location = new Point(M, 642);
+            phCard.Size = new Size(852, 56);
+            Controls.Add(phCard);
+
+            chkPlaceholder = new SmallCheck();
+            chkPlaceholder.Text = "删除后自动建占位文件（防止启动/更新时重新下载，推荐）";
+            chkPlaceholder.Checked = true;
+            chkPlaceholder.BackColor = Theme.Card;
+            chkPlaceholder.Location = new Point(10, 4);
+            chkPlaceholder.Size = new Size(560, 28);
+            chkPlaceholder.StateChanged += delegate { SavePrefs(); };
+            phCard.Controls.Add(chkPlaceholder);
+
+            lblPhStatus = new Label();
+            lblPhStatus.Text = "当前没有占位文件";
+            lblPhStatus.Font = Theme.FSmall;
+            lblPhStatus.ForeColor = Theme.TextDim;
+            lblPhStatus.BackColor = Theme.Card;
+            lblPhStatus.AutoSize = false;
+            lblPhStatus.AutoEllipsis = true;
+            lblPhStatus.Location = new Point(28, 31);
+            lblPhStatus.Size = new Size(610, 18);
+            phCard.Controls.Add(lblPhStatus);
+
+            btnRemovePlaceholders = new FlatButton();
+            btnRemovePlaceholders.Text = "清除占位（回滚）";
+            btnRemovePlaceholders.Size = new Size(146, 32);
+            btnRemovePlaceholders.Radius = 10;
+            btnRemovePlaceholders.Location = new Point(852 - 18 - 146, 12);
+            btnRemovePlaceholders.Enabled = false;
+            btnRemovePlaceholders.Click += delegate { RemovePlaceholders(); };
+            phCard.Controls.Add(btnRemovePlaceholders);
 
             // 底部
             chkPreview = new SmallCheck();
@@ -1398,18 +2054,7 @@ namespace GenshinSlim
         // 日志和配置的落脚点：优先 exe 同目录（绿色版），写不进去（装在 Program Files）就退到 LocalAppData
         static string AppDataDir()
         {
-            try
-            {
-                string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
-                string t = Path.Combine(exeDir, ".wt");
-                File.WriteAllBytes(t, new byte[0]);
-                File.Delete(t);
-                return exeDir;
-            }
-            catch { }
-            string p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "原神瘦身");
-            try { Directory.CreateDirectory(p); } catch { }
-            return p;
+            return AppEnv.DataDir();
         }
 
         // 记住上次删的是哪一支；没记录时按现有文件推断（某支已经没了就继续删那支）
@@ -1438,9 +2083,38 @@ namespace GenshinSlim
             try
             {
                 string f = Path.Combine(AppDataDir(), "原神瘦身.ini");
-                File.WriteAllText(f, "gender=" + gender + "\r\n", new UTF8Encoding(false));
+                File.WriteAllText(f, "gender=" + gender + "\r\nplaceholder=" + (chkPlaceholder.Checked ? "1" : "0") + "\r\n", new UTF8Encoding(false));
             }
             catch { }
+        }
+
+        bool LoadPlaceholderPref()
+        {
+            try
+            {
+                string f = Path.Combine(AppDataDir(), "原神瘦身.ini");
+                if (!File.Exists(f)) return true;
+                foreach (string line in File.ReadAllLines(f))
+                {
+                    string t = line.Trim();
+                    if (t.StartsWith("placeholder=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string v = t.Substring(12).Trim();
+                        if (v == "0") return false;
+                        if (v == "1") return true;
+                    }
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        void SavePrefs()
+        {
+            string gender = "";
+            if (radDelGirl.Selected) gender = "Girl";
+            else if (radDelBoy.Selected) gender = "Boy";
+            SaveChoice(gender);
         }
 
         void SelectOnly(RadioRow which)
@@ -1449,6 +2123,7 @@ namespace GenshinSlim
             radDelGirl.Selected = (which == radDelGirl);
             radDelBoy.Selected = (which == radDelBoy);
             radKeep.Invalidate(); radDelGirl.Invalidate(); radDelBoy.Invalidate();
+            SavePrefs();
             UpdateSummary();
         }
 
@@ -1492,8 +2167,54 @@ namespace GenshinSlim
         {
             root = p;
             lblPath.Text = p;
+            btnLaunch.Enabled = (p != null);
             Logger.Write("定位到原神目录: " + p);
             StartScan();
+        }
+
+        // 快捷启动：直接拉游戏本体 exe（不走启动器），配合防重下占位用
+        void LaunchGame()
+        {
+            if (root == null)
+            {
+                MessageBox.Show(this, "还没有定位到原神目录。", "原神瘦身", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (GameRunning())
+            {
+                MessageBox.Show(this, "检测到原神已经在运行了。", "原神瘦身", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string exe = null;
+            foreach (string n in new string[] { "YuanShen.exe", "GenshinImpact.exe", "Genshin Impact.exe" })
+            {
+                try
+                {
+                    string p = Path.Combine(root, n);
+                    if (File.Exists(p)) { exe = p; break; }
+                }
+                catch { }
+            }
+            if (exe == null)
+            {
+                MessageBox.Show(this, "游戏目录里没有找到启动程序（YuanShen.exe / GenshinImpact.exe）。", "原神瘦身", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = exe;
+                psi.WorkingDirectory = root;
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+                Logger.Write("快捷启动游戏: " + exe);
+                SetStatus("已启动原神（直连 exe，不经过启动器），等待游戏启动…");
+            }
+            catch (Exception ex)
+            {
+                Logger.Write("快捷启动失败: " + ex.Message);
+                MessageBox.Show(this, "启动失败：" + ex.Message + "\r\n可尝试关掉启动器或右键「以管理员身份运行」本程序。", "原神瘦身", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         void StartScan()
@@ -1531,6 +2252,13 @@ namespace GenshinSlim
             dataDir = res.DataDir;
             lastBoyBytes = res.BoyBytes;
             lastGirlBytes = res.GirlBytes;
+            lastCommonBytes = res.CommonBytes;
+            chkCommon.Text = res.CommonBytes > 0
+                ? ("同时删除公共剧情动画（男/女主共用，" + res.CommonFiles.Count + " 个，可省 " + Theme.Size(res.CommonBytes) + "）")
+                : "同时删除公共剧情动画（男/女主共用，当前没有）";
+            chkCommon.Enabled = res.CommonBytes > 0;
+            chkCommon.Invalidate();
+            scrollY = 0;
             rows.Clear();
             rowsHost.SuspendLayout();
             rowsHost.Controls.Clear();
@@ -1540,11 +2268,11 @@ namespace GenshinSlim
             {
                 CheckRow row = new CheckRow();
                 row.Title = it.Title;
-                row.Desc = it.Desc;
+                row.Desc = it.Bytes > 0 ? it.Desc : it.Desc + "（无内容，计 0）";
                 row.SizeText = Theme.Size(it.Bytes);
                 row.Checked = it.DefaultChecked;
                 row.Location = new Point(0, index * RowH);
-                row.Size = new Size(rowsHost.ClientSize.Width - 2, RowH);
+                row.Size = new Size(rowsHost.ClientSize.Width - 10, RowH);
                 row.Tag = it;
                 row.StateChanged += delegate { UpdateSummary(); };
                 rowsHost.Controls.Add(row);
@@ -1552,6 +2280,7 @@ namespace GenshinSlim
                 index++;
             }
             rowsHost.ResumeLayout();
+            ApplyScroll();
 
             radDelGirl.Title = "我的主角是「空」（男）→ 删除「荧」分支过场动画";
             radDelGirl.SizeText = "可省 " + Theme.Size(res.GirlBytes);
@@ -1564,15 +2293,19 @@ namespace GenshinSlim
             radDelBoy.Invalidate();
 
             string branch = LoadChoice();
-            if (branch == null)
-            {
-                if (res.GirlBytes == 0 && res.BoyBytes > 0) branch = "Girl";
-                else if (res.BoyBytes == 0 && res.GirlBytes > 0) branch = "Boy";
-            }
             if (!hasVideo) branch = null;
+            // 选的那一侧已经没东西了（比如刚删过），就别继续勾着，回到「不删」
+            if (branch == "Girl" && res.GirlBytes == 0) branch = null;
+            if (branch == "Boy" && res.BoyBytes == 0) branch = null;
             if (branch == "Girl") SelectOnly(radDelGirl);
             else if (branch == "Boy") SelectOnly(radDelBoy);
             else SelectOnly(radKeep);
+
+            bool hasPh = res.PlaceholderCount > 0;
+            lblPhStatus.Text = hasPh
+                ? string.Format("当前占位 {0} 个 · 逻辑 {1} · 实际占 0 字节（只是空壳，不会恢复已删视频）", res.PlaceholderCount, Theme.Size(res.PlaceholderBytes))
+                : "当前没有占位文件";
+            btnRemovePlaceholders.Enabled = hasPh;
             UpdateSummary();
             string st = string.Format("扫描完成：{0} · 共 {1} 个可清理项。", res.ClientName, items.Count);
             if (!string.IsNullOrEmpty(res.SafetyNote)) st += "  安全检查：" + res.SafetyNote;
@@ -1595,6 +2328,7 @@ namespace GenshinSlim
             }
             if (radDelGirl.Selected) { total += lastGirlBytes; count++; }
             else if (radDelBoy.Selected) { total += lastBoyBytes; count++; }
+            if (chkCommon.Checked && lastCommonBytes > 0) { total += lastCommonBytes; count++; }
             string left = string.Format("已选 {0} 项 · 预计释放 {1}", count, Theme.Size(total));
             SetStatus(left);
         }
@@ -1608,7 +2342,18 @@ namespace GenshinSlim
             string[] names = new string[] { "YuanShen", "GenshinImpact", "GenshinImpact_Data" };
             foreach (string n in names)
             {
-                try { Process[] ps = Process.GetProcessesByName(n); if (ps.Length > 0) return true; }
+                try
+                {
+                    foreach (Process p in Process.GetProcessesByName(n))
+                    {
+                        try
+                        {
+                            // 只认有主窗口的进程：游戏退出后偶尔会残留无窗口的僵尸进程，不能因此拦住清理
+                            if (p.MainWindowHandle != IntPtr.Zero) return true;
+                        }
+                        catch { }
+                    }
+                }
                 catch { }
             }
             return false;
@@ -1620,12 +2365,13 @@ namespace GenshinSlim
             if (GameRunning()) { MessageBox.Show(this, "检测到原神正在运行，请先退出游戏再清理。", "原神瘦身", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
 
             List<Item> chosen = new List<Item>();
-            foreach (CheckRow r in rows) if (r.Checked) { Item it = r.Tag as Item; if (it != null) chosen.Add(it); }
+            foreach (CheckRow r in rows) if (r.Checked) { Item it = r.Tag as Item; if (it != null && it.Targets.Count > 0) chosen.Add(it); }
             string gender = null;
             if (radDelGirl.Selected) gender = "Girl";
             else if (radDelBoy.Selected) gender = "Boy";
+            bool delCommon = chkCommon.Checked && lastCommonBytes > 0;
 
-            if (chosen.Count == 0 && gender == null)
+            if (chosen.Count == 0 && gender == null && !delCommon)
             {
                 MessageBox.Show(this, "没有勾选任何清理项。", "原神瘦身", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
@@ -1640,6 +2386,7 @@ namespace GenshinSlim
             }
             if (gender == "Girl") { total += lastGirlBytes; sb.AppendLine("· 删除「荧」分支过场 CG  " + Theme.Size(lastGirlBytes)); }
             else if (gender == "Boy") { total += lastBoyBytes; sb.AppendLine("· 删除「空」分支过场 CG  " + Theme.Size(lastBoyBytes)); }
+            if (delCommon) { total += lastCommonBytes; sb.AppendLine("· 删除公共剧情动画  " + Theme.Size(lastCommonBytes)); }
 
             if (chkPreview.Checked)
             {
@@ -1650,7 +2397,8 @@ namespace GenshinSlim
             }
 
             using (ConfirmDialog d = new ConfirmDialog("确认清理",
-                "即将删除以下内容，合计 " + Theme.Size(total) + "：\r\n\r\n" + sb.ToString() + "\r\n删除不进回收站，误删只能靠启动器重新下载。是否继续？",
+                "即将清理以下内容，合计 " + Theme.Size(total) + "：\r\n\r\n" + sb.ToString() +
+                "\r\n资源块类项目会先移入「_原神瘦身隔离区」，可以原样搬回；\r\n其余项目直接删除、不进回收站，误删只能靠启动器「修复游戏」重新下载。\r\n是否继续？",
                 "继续清理", true))
             {
                 if (d.ShowDialog(this) != DialogResult.OK || !d.Accepted) return;
@@ -1659,37 +2407,62 @@ namespace GenshinSlim
             btnClean.Enabled = false;
             btnClean.Busy = true;
             Application.DoEvents();
+            SavePrefs();
             Logger.Write("开始清理，目录: " + root);
 
             long freed = 0;
             int fails = 0;
             string quarantineDir = null;
+            List<string> deletedFiles = new List<string>();
 
             foreach (Item it in chosen)
             {
                 SetStatus("正在清理：" + it.Title);
                 Application.DoEvents();
-                if (it.Key == "orphan")
+                // 按目标路径判断：资源块一律先移进隔离区（可回退），其余才直删
+                string mainBlocks = Path.Combine(dataDir, @"StreamingAssets\AssetBundles\blocks");
+                string persistBlocks = Path.Combine(dataDir, @"Persistent\AssetBundles");
+                List<string> qMain = new List<string>(), qPersist = new List<string>(), direct = new List<string>();
+                foreach (string t in it.Targets)
                 {
-                    // 残留块不直删：先移进隔离区，游戏能正常进再清空
-                    string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                    quarantineDir = Path.Combine(root, @"_原神瘦身隔离区\" + stamp);
-                    try { Directory.CreateDirectory(quarantineDir); }
-                    catch { quarantineDir = null; }
+                    string full = t;
+                    try { full = Path.GetFullPath(t); } catch { }
+                    if (full.StartsWith(mainBlocks, StringComparison.OrdinalIgnoreCase)) qMain.Add(t);
+                    else if (full.StartsWith(persistBlocks, StringComparison.OrdinalIgnoreCase)) qPersist.Add(t);
+                    else direct.Add(t);
+                }
+                if (qMain.Count > 0 || qPersist.Count > 0)
+                {
+                    if (quarantineDir == null)
+                    {
+                        string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                        quarantineDir = Path.Combine(root, @"_原神瘦身隔离区\" + stamp);
+                        try { Directory.CreateDirectory(quarantineDir); }
+                        catch { quarantineDir = null; }
+                    }
                     if (quarantineDir != null)
                     {
                         int qf = 0;
-                        string blockRoot = Path.Combine(dataDir, @"StreamingAssets\AssetBundles\blocks");
-                        long qGot = Cleaner.QuarantineFiles(it.Targets, blockRoot, quarantineDir, out qf);
-                        freed += qGot; fails += qf;
-                        Logger.Write(string.Format("残留资源块: 移入隔离区 {0}，失败 {1} 个 → {2}", Theme.Size(qGot), qf, quarantineDir));
-                        continue;
+                        long qGot = 0;
+                        if (qMain.Count > 0) qGot += Cleaner.QuarantineFiles(qMain, mainBlocks, quarantineDir, out qf);
+                        int qf2 = 0;
+                        if (qPersist.Count > 0) qGot += Cleaner.QuarantineFiles(qPersist, persistBlocks, quarantineDir, out qf2);
+                        freed += qGot; fails += qf + qf2;
+                        Logger.Write(string.Format("{0}: 移入隔离区 {1}，失败 {2} 个 → {3}", it.Title, Theme.Size(qGot), qf + qf2, quarantineDir));
                     }
                 }
-                int f = 0;
-                long got = Cleaner.DeletePaths(it.Targets, out f, delegate (string n) { });
-                freed += got; fails += f;
-                Logger.Write(string.Format("{0}: 释放 {1}，失败 {2} 项", it.Title, Theme.Size(got), f));
+                if (direct.Count > 0)
+                {
+                    List<string> before = Cleaner.CollectFiles(direct);
+                    int f = 0;
+                    long got = Cleaner.DeletePaths(direct, out f, delegate (string n) { });
+                    foreach (string df in before)
+                    {
+                        try { if (!File.Exists(df)) deletedFiles.Add(df); } catch { }
+                    }
+                    freed += got; fails += f;
+                    Logger.Write(string.Format("{0}: 释放 {1}，失败 {2} 项", it.Title, Theme.Size(got), f));
+                }
             }
 
             if (gender != null)
@@ -1711,8 +2484,46 @@ namespace GenshinSlim
                 catch { }
                 int vfails = 0;
                 long got = Cleaner.DeletePaths(files, out vfails, delegate (string n) { });
+                foreach (string df in files) { try { if (!File.Exists(df)) deletedFiles.Add(df); } catch { } }
                 freed += got; fails += vfails;
                 Logger.Write(string.Format("过场CG({0}): 释放 {1}，失败 {2} 个", gender, Theme.Size(got), vfails));
+            }
+
+            if (delCommon)
+            {
+                SetStatus("正在清理：公共剧情动画");
+                Application.DoEvents();
+                List<string> files = new List<string>();
+                string vdir = dataDir == null ? null : Path.Combine(dataDir, @"StreamingAssets\VideoAssets\StandaloneWindows64");
+                try
+                {
+                    if (vdir != null && Directory.Exists(vdir))
+                    {
+                        foreach (string vf in Directory.GetFiles(vdir, "Cs_*.usm"))
+                        {
+                            string fn = Path.GetFileName(vf);
+                            if (fn.EndsWith("_Boy.usm", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (fn.EndsWith("_Girl.usm", StringComparison.OrdinalIgnoreCase)) continue;
+                            files.Add(vf);
+                        }
+                    }
+                }
+                catch { }
+                int vfails = 0;
+                long got = Cleaner.DeletePaths(files, out vfails, delegate (string n) { });
+                foreach (string df in files) { try { if (!File.Exists(df)) deletedFiles.Add(df); } catch { } }
+                freed += got; fails += vfails;
+                Logger.Write(string.Format("公共剧情动画: 释放 {0}，失败 {1} 个", Theme.Size(got), vfails));
+            }
+
+            Placeholders.MakeResult phr = null;
+            if (chkPlaceholder.Checked && deletedFiles.Count > 0)
+            {
+                SetStatus("正在创建防重下占位…");
+                Application.DoEvents();
+                phr = Placeholders.CreateForDeleted(dataDir, deletedFiles);
+                Logger.Write(string.Format("防重下占位: 新建 {0} 个，逻辑 {1}，实际 0 字节，失败 {2}，不在清单内跳过 {3}",
+                    phr.Created, Theme.Size(phr.LogicalBytes), phr.Failed, phr.Skipped));
             }
 
             Logger.Write(string.Format("清理结束，共释放 {0}，失败 {1} 项", Theme.Size(freed), fails));
@@ -1723,8 +2534,21 @@ namespace GenshinSlim
             StartScan();
 
             string msg = "清理完成，共释放 " + Theme.Size(freed) + "。";
+            if (phr != null && phr.Created > 0)
+                msg += "\r\n\r\n已为 " + phr.Created + " 个被删文件创建防重下占位（逻辑 " + Theme.Size(phr.LogicalBytes) + "，实际占 0 字节）。\r\n游戏启动 / 更新校验时会认为这些文件还在，不会再重新下载。";
+            if (phr != null && phr.Failed > 0) msg += "\r\n有 " + phr.Failed + " 个占位创建失败（可在日志中查看）。";
+            if (phr != null && phr.Created > 0)
+                msg += "\r\n想退回“纯删除”状态，点主界面的「清除占位（回滚）」即可（不会恢复已删视频）。";
             if (fails > 0) msg += "\r\n有 " + fails + " 个文件/目录删除失败（可能被占用），可关掉启动器后重试。";
-            if (quarantineDir != null) msg += "\r\n\r\n残留块已移入隔离区：\r\n" + quarantineDir;
+            if (quarantineDir != null) msg += "\r\n\r\n残留/缓存块已移入隔离区：\r\n" + quarantineDir;
+            int missRes = 0, totalRes = 0;
+            if (dataDir != null)
+            {
+                missRes = Scanner.CountMissingResBlocks(Path.Combine(dataDir, "StreamingAssets"), Path.Combine(dataDir, "Persistent"), out totalRes);
+                Logger.Write(string.Format("资源自检：清单资源块 {0} 个，本地缺失 {1} 个", totalRes, missRes));
+            }
+            if (missRes > 0)
+                msg += "\r\n\r\n资源自检：清单点名的 " + totalRes + " 个资源块里，本地缺 " + missRes + " 个。\r\n若游戏内出现界面「加载失败」，请用启动器「修复游戏」补回。";
             msg += "\r\n\r\n日志：" + (Logger.Path == null ? "未生成" : Logger.Path);
             using (ConfirmDialog d = new ConfirmDialog("清理结果", msg, "知道了", false)) { d.ShowDialog(this); }
 
@@ -1756,6 +2580,36 @@ namespace GenshinSlim
             }
         }
 
+        void RemovePlaceholders()
+        {
+            if (root == null || dataDir == null) return;
+            if (GameRunning()) { MessageBox.Show(this, "检测到原神正在运行，请先退出游戏再操作。", "原神瘦身", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            long logical = 0;
+            int cnt = 0;
+            try { cnt = Placeholders.Scan(dataDir, out logical); } catch { }
+            if (cnt == 0)
+            {
+                MessageBox.Show(this, "当前没有发现占位文件。", "原神瘦身", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            using (ConfirmDialog d = new ConfirmDialog("清除占位文件（回滚）",
+                "将删除 " + cnt + " 个占位文件（逻辑 " + Theme.Size(logical) + "，实际占 0 字节）。\r\n\r\n" +
+                "注意：这只删除“空壳”，不会恢复已删的视频/语音；\r\n清除后下次启动游戏或更新时会重新下载缺失文件。\r\n是否继续？",
+                "清除占位", true))
+            {
+                if (d.ShowDialog(this) != DialogResult.OK || !d.Accepted) return;
+            }
+            btnRemovePlaceholders.Enabled = false;
+            Application.DoEvents();
+            Placeholders.RemoveResult rr = Placeholders.RemoveAll(dataDir);
+            Logger.Write(string.Format("清除占位: 删除 {0} 个，跳过非占位 {1} 个，失败 {2} 个", rr.Removed, rr.Skipped, rr.Failed));
+            StartScan();
+            string msg = "已清除占位文件 " + rr.Removed + " 个。";
+            if (rr.Skipped > 0) msg += "\r\n跳过 " + rr.Skipped + " 个非占位文件（真实文件，未动）。";
+            if (rr.Failed > 0) msg += "\r\n有 " + rr.Failed + " 个删除失败，可退出游戏/启动器后重试。";
+            using (ConfirmDialog d = new ConfirmDialog("清除结果", msg, "知道了", false)) { d.ShowDialog(this); }
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
@@ -1780,10 +2634,55 @@ namespace GenshinSlim
                 sb.AppendLine("items=" + res.Items.Count);
                 foreach (Item it in res.Items)
                     sb.AppendLine(string.Format("  {0} | {1} | {2} | {3} 个", it.Key, it.Title, Theme.Size(it.Bytes), it.Count));
-                sb.AppendLine("boy=" + Theme.Size(res.BoyBytes) + " girl=" + Theme.Size(res.GirlBytes));
+                sb.AppendLine("boy=" + Theme.Size(res.BoyBytes) + " girl=" + Theme.Size(res.GirlBytes)
+                    + " common=" + Theme.Size(res.CommonBytes) + "/" + res.CommonFiles.Count + " 个");
+                sb.AppendLine("placeholders=" + res.PlaceholderCount + " 个 / 逻辑 " + Theme.Size(res.PlaceholderBytes));
+                if (!string.IsNullOrEmpty(res.DataDir))
+                {
+                    string sa = Path.Combine(res.DataDir, "StreamingAssets");
+                    string per = Path.Combine(res.DataDir, "Persistent");
+                    int tot = 0;
+                    int miss = Scanner.CountMissingResBlocks(sa, per, out tot);
+                    sb.AppendLine(string.Format("resBlocks={0} missing={1}", tot, miss));
+                    long qb; int qc; string qn;
+                    List<string> q = new List<string>();
+                    bool qok = Scanner.GetStalePersistFiles(sa, per, q, out qb, out qc, out qn);
+                    sb.AppendLine("staleCache=" + (qok ? (qc + " 个 / " + Theme.Size(qb) + " | " + qn) : qn));
+                }
             }
             string outp = Path.Combine(Path.GetTempPath(), "gs_selftest.txt");
             File.WriteAllText(outp, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        static void PhTest()
+        {
+            StringBuilder sb = new StringBuilder();
+            string tmp = Path.Combine(Path.GetTempPath(), "gs_phtest_" + DateTime.Now.Ticks);
+            try
+            {
+                string dataDir = Path.Combine(tmp, "data");
+                string sa = Path.Combine(dataDir, "StreamingAssets");
+                Directory.CreateDirectory(sa);
+                File.WriteAllText(Path.Combine(sa, "res_versions_streaming"),
+                    "{\"remoteName\":\"StandaloneWindows64/test_a.usm\",\"md5\":\"x\",\"fileSize\":123456789}\n" +
+                    "{\"remoteName\":\"BeyondUGC/test_b.pck\",\"md5\":\"x\",\"fileSize\":4567890}\n", new UTF8Encoding(false));
+                string usm = Path.Combine(sa, @"VideoAssets\StandaloneWindows64\test_a.usm");
+                string pck = Path.Combine(sa, @"AudioAssets\BeyondUGC\test_b.pck");
+                Placeholders.MakeResult mr = Placeholders.CreateForDeleted(dataDir, new List<string> { usm, pck, Path.Combine(tmp, "not_in_manifest.txt") });
+                sb.AppendLine(string.Format("created={0} failed={1} skipped={2} logical={3}", mr.Created, mr.Failed, mr.Skipped, mr.LogicalBytes));
+                long lb; int sc = Placeholders.Scan(dataDir, out lb);
+                sb.AppendLine(string.Format("scan={0} logical={1}", sc, lb));
+                sb.AppendLine(string.Format("usmSparse={0} usmLen={1} usmReal={2}", Placeholders.IsSparse(usm), new FileInfo(usm).Length, Placeholders.RealSize(usm)));
+                sb.AppendLine(string.Format("pckSparse={0} pckLen={1} pckReal={2}", Placeholders.IsSparse(pck), new FileInfo(pck).Length, Placeholders.RealSize(pck)));
+                string real = Path.Combine(sa, @"VideoAssets\StandaloneWindows64\real.usm");
+                File.WriteAllBytes(real, new byte[10]);
+                Placeholders.RemoveResult rr = Placeholders.RemoveAll(dataDir);
+                sb.AppendLine(string.Format("removed={0} skipped={1} failed={2}", rr.Removed, rr.Skipped, rr.Failed));
+                sb.AppendLine(string.Format("usmExistsAfter={0} pckExistsAfter={1} realStillExists={2}", File.Exists(usm), File.Exists(pck), File.Exists(real)));
+            }
+            catch (Exception ex) { sb.AppendLine("ERR " + ex); }
+            finally { try { Directory.Delete(tmp, true); } catch { } }
+            File.WriteAllText(Path.Combine(Path.GetTempPath(), "gs_phtest.txt"), sb.ToString(), new UTF8Encoding(false));
         }
 
         [STAThread]
@@ -1793,6 +2692,11 @@ namespace GenshinSlim
             if (args.Length > 1 && args[1] == "--selftest")
             {
                 SelfTest(args.Length > 2 ? args[2] : null);
+                return;
+            }
+            if (args.Length > 1 && args[1] == "--phtest")
+            {
+                PhTest();
                 return;
             }
             Application.EnableVisualStyles();
