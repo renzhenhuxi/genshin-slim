@@ -60,9 +60,13 @@
 
 ## 下载
 
-- [dist/原神瘦身_Setup_v1.9.exe](dist/原神瘦身_Setup_v1.9.exe) —— 安装版（单文件安装包，可选安装位置、可选创建桌面/开始菜单快捷方式）
-- [dist/原神瘦身_v1.9.exe](dist/原神瘦身_v1.9.exe) —— 便携版，双击即用
-- 旧版 v1.0 安装包 / 便携 zip 保留在 `dist/` 里作历史对照
+**GitHub Releases（推荐）**：[v1.9](https://github.com/renzhenhuxi/genshin-slim/releases/tag/v1.9)
+
+- [GenshinSlim_Setup_v1.9.exe](https://github.com/renzhenhuxi/genshin-slim/releases/download/v1.9/GenshinSlim_Setup_v1.9.exe) —— 安装版（单文件安装包，可选安装位置、可选创建桌面/开始菜单快捷方式）
+- [GenshinSlim_Portable_v1.9.exe](https://github.com/renzhenhuxi/genshin-slim/releases/download/v1.9/GenshinSlim_Portable_v1.9.exe) —— 便携版，双击即用
+
+仓库内也保留了文件：[dist/原神瘦身_Setup_v1.9.exe](dist/原神瘦身_Setup_v1.9.exe)、[dist/原神瘦身_v1.9.exe](dist/原神瘦身_v1.9.exe)。
+旧版 v1.0 安装包 / 便携 zip 保留在 `dist/` 里作历史对照
 
 程序未做数字签名，首次运行 Windows 可能提示「未知发布者」，点「更多信息 → 仍要运行」即可。
 介意二进制的话，`src/GenshinSlim.cs` 是完整源码，可自行审阅或编译。
