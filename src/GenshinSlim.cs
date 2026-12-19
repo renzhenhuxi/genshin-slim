@@ -16,7 +16,7 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("原神瘦身")]
 [assembly: System.Reflection.AssemblyDescription("清理原神 PC 客户端冗余文件（非官方工具）")]
 [assembly: System.Reflection.AssemblyProduct("原神瘦身")]
-[assembly: System.Reflection.AssemblyFileVersion("1.9.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.0.0.0")]
 [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
 
 namespace GenshinSlim
@@ -212,27 +212,23 @@ namespace GenshinSlim
             finally { CloseHandle(h); }
         }
 
-        static string TargetPath(string sa, string remoteName)
+        static string TargetPath(string assetRoot, string remoteName)
         {
             if (string.IsNullOrEmpty(remoteName)) return null;
             string rn = remoteName.Replace('\\', '/');
             if (rn.IndexOf("..", StringComparison.Ordinal) >= 0) return null;
             string ext = Path.GetExtension(rn).ToLowerInvariant();
             if (ext == ".usm" && rn.StartsWith("StandaloneWindows64/", StringComparison.OrdinalIgnoreCase))
-                return Path.Combine(sa, "VideoAssets", rn.Replace('/', '\\'));
+                return Path.Combine(assetRoot, "VideoAssets", rn.Replace('/', '\\'));
             if (ext == ".pck")
-                return Path.Combine(sa, "AudioAssets", rn.Replace('/', '\\'));
+                return Path.Combine(assetRoot, "AudioAssets", rn.Replace('/', '\\'));
             return null;
         }
 
-        // 读 res_versions_streaming：只收能映射到 .usm / .pck 的条目 → (本地完整路径, 清单大小)
-        public static Dictionary<string, long> LoadManifestMap(string dataDir)
+        static void AddManifestMap(Dictionary<string, long> map, string assetRoot, string manifest)
         {
-            Dictionary<string, long> map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-            if (string.IsNullOrEmpty(dataDir)) return map;
-            string sa = Path.Combine(dataDir, "StreamingAssets");
-            string manifest = Path.Combine(sa, "res_versions_streaming");
-            if (!File.Exists(manifest)) return map;
+            if (map == null || string.IsNullOrEmpty(assetRoot) || string.IsNullOrEmpty(manifest)) return;
+            if (!File.Exists(manifest)) return;
             Regex reName = new Regex("\"remoteName\"\\s*:\\s*\"([^\"]+)\"");
             Regex reSize = new Regex("\"fileSize\"\\s*:\\s*(\\d+)");
             try
@@ -249,12 +245,24 @@ namespace GenshinSlim
                         if (!ms.Success) continue;
                         long size;
                         if (!long.TryParse(ms.Groups[1].Value, out size)) continue;
-                        string p = TargetPath(sa, mn.Groups[1].Value);
+                        string p = TargetPath(assetRoot, mn.Groups[1].Value);
                         if (p != null) map[p] = size;
                     }
                 }
             }
             catch { }
+        }
+
+        // 读两份清单：res_versions_streaming → StreamingAssets；res_versions_persist → Persistent
+        // 只收能映射到 .usm / .pck 的条目 → (本地完整路径, 清单大小)
+        public static Dictionary<string, long> LoadManifestMap(string dataDir)
+        {
+            Dictionary<string, long> map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(dataDir)) return map;
+            string sa = Path.Combine(dataDir, "StreamingAssets");
+            string per = Path.Combine(dataDir, "Persistent");
+            AddManifestMap(map, sa, Path.Combine(sa, "res_versions_streaming"));
+            AddManifestMap(map, per, Path.Combine(per, "res_versions_persist"));
             return map;
         }
 
@@ -439,6 +447,16 @@ namespace GenshinSlim
             }
             catch { }
             return null;
+        }
+
+        // 剧情视频可能落在两个位置：基础安装层 StreamingAssets + 补下载/修复层 Persistent
+        public static string[] VideoDirs(string dataDir)
+        {
+            if (string.IsNullOrEmpty(dataDir)) return new string[0];
+            return new string[] {
+                Path.Combine(dataDir, @"StreamingAssets\VideoAssets\StandaloneWindows64"),
+                Path.Combine(dataDir, @"Persistent\VideoAssets\StandaloneWindows64")
+            };
         }
 
         public static string ClientName(string root, string dataDir)
@@ -995,9 +1013,9 @@ namespace GenshinSlim
             }
             try
             {
-                string vd = Path.Combine(sa, @"VideoAssets\StandaloneWindows64");
-                if (Directory.Exists(vd))
+                foreach (string vd in Scanner.VideoDirs(data))
                 {
+                    if (!Directory.Exists(vd)) continue;
                     foreach (string f in Directory.GetFiles(vd, "Cs_Beyond*.usm"))
                     {
                         long l = 0; try { l = Placeholders.RealSize(f); } catch { }
@@ -1096,11 +1114,11 @@ namespace GenshinSlim
             }
 
             // 6 公共剧情动画（男女主共用，文件名没有 Gender 后缀）→ 收进下面 CG 卡片的勾选项
-            string vdirC = Path.Combine(sa, @"VideoAssets\StandaloneWindows64");
             try
             {
-                if (Directory.Exists(vdirC))
+                foreach (string vdirC in Scanner.VideoDirs(data))
                 {
+                    if (!Directory.Exists(vdirC)) continue;
                     foreach (string f in Directory.GetFiles(vdirC, "Cs_*.usm"))
                     {
                         string fn = Path.GetFileName(f);
@@ -1115,11 +1133,11 @@ namespace GenshinSlim
             catch { }
 
             // 过场 CG 分支
-            string vdir = Path.Combine(sa, @"VideoAssets\StandaloneWindows64");
             try
             {
-                if (Directory.Exists(vdir))
+                foreach (string vdir in Scanner.VideoDirs(data))
                 {
+                    if (!Directory.Exists(vdir)) continue;
                     foreach (string f in Directory.GetFiles(vdir, "*.usm"))
                     {
                         string name = Path.GetFileName(f);
@@ -2470,18 +2488,18 @@ namespace GenshinSlim
                 SetStatus("正在清理：过场 CG");
                 Application.DoEvents();
                 List<string> files = new List<string>();
-                // 重新从磁盘收集，保证与实际状态一致
-                string vdir = dataDir == null ? null : Path.Combine(dataDir, @"StreamingAssets\VideoAssets\StandaloneWindows64");
-                try
+                // 重新从磁盘收集，保证与实际状态一致（StreamingAssets + Persistent 两层）
+                foreach (string vdir in Scanner.VideoDirs(dataDir))
                 {
-                    if (vdir != null && Directory.Exists(vdir))
+                    try
                     {
+                        if (!Directory.Exists(vdir)) continue;
                         string suffix = (gender == "Girl") ? "Girl.usm" : "Boy.usm";
                         foreach (string vf in Directory.GetFiles(vdir, "*.usm"))
                             if (vf.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) files.Add(vf);
                     }
+                    catch { }
                 }
-                catch { }
                 int vfails = 0;
                 long got = Cleaner.DeletePaths(files, out vfails, delegate (string n) { });
                 foreach (string df in files) { try { if (!File.Exists(df)) deletedFiles.Add(df); } catch { } }
@@ -2494,11 +2512,11 @@ namespace GenshinSlim
                 SetStatus("正在清理：公共剧情动画");
                 Application.DoEvents();
                 List<string> files = new List<string>();
-                string vdir = dataDir == null ? null : Path.Combine(dataDir, @"StreamingAssets\VideoAssets\StandaloneWindows64");
-                try
+                foreach (string vdir in Scanner.VideoDirs(dataDir))
                 {
-                    if (vdir != null && Directory.Exists(vdir))
+                    try
                     {
+                        if (!Directory.Exists(vdir)) continue;
                         foreach (string vf in Directory.GetFiles(vdir, "Cs_*.usm"))
                         {
                             string fn = Path.GetFileName(vf);
@@ -2507,8 +2525,8 @@ namespace GenshinSlim
                             files.Add(vf);
                         }
                     }
+                    catch { }
                 }
-                catch { }
                 int vfails = 0;
                 long got = Cleaner.DeletePaths(files, out vfails, delegate (string n) { });
                 foreach (string df in files) { try { if (!File.Exists(df)) deletedFiles.Add(df); } catch { } }
@@ -2662,23 +2680,32 @@ namespace GenshinSlim
             {
                 string dataDir = Path.Combine(tmp, "data");
                 string sa = Path.Combine(dataDir, "StreamingAssets");
+                string per = Path.Combine(dataDir, "Persistent");
                 Directory.CreateDirectory(sa);
+                Directory.CreateDirectory(per);
                 File.WriteAllText(Path.Combine(sa, "res_versions_streaming"),
                     "{\"remoteName\":\"StandaloneWindows64/test_a.usm\",\"md5\":\"x\",\"fileSize\":123456789}\n" +
                     "{\"remoteName\":\"BeyondUGC/test_b.pck\",\"md5\":\"x\",\"fileSize\":4567890}\n", new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(per, "res_versions_persist"),
+                    "{\"remoteName\":\"StandaloneWindows64/test_p.usm\",\"md5\":\"x\",\"fileSize\":22222222}\n" +
+                    "{\"remoteName\":\"BeyondUGC/test_p.pck\",\"md5\":\"x\",\"fileSize\":3333333}\n", new UTF8Encoding(false));
                 string usm = Path.Combine(sa, @"VideoAssets\StandaloneWindows64\test_a.usm");
                 string pck = Path.Combine(sa, @"AudioAssets\BeyondUGC\test_b.pck");
-                Placeholders.MakeResult mr = Placeholders.CreateForDeleted(dataDir, new List<string> { usm, pck, Path.Combine(tmp, "not_in_manifest.txt") });
+                string pUsm = Path.Combine(per, @"VideoAssets\StandaloneWindows64\test_p.usm");
+                string pPck = Path.Combine(per, @"AudioAssets\BeyondUGC\test_p.pck");
+                Placeholders.MakeResult mr = Placeholders.CreateForDeleted(dataDir, new List<string> { usm, pck, pUsm, pPck, Path.Combine(tmp, "not_in_manifest.txt") });
                 sb.AppendLine(string.Format("created={0} failed={1} skipped={2} logical={3}", mr.Created, mr.Failed, mr.Skipped, mr.LogicalBytes));
                 long lb; int sc = Placeholders.Scan(dataDir, out lb);
                 sb.AppendLine(string.Format("scan={0} logical={1}", sc, lb));
                 sb.AppendLine(string.Format("usmSparse={0} usmLen={1} usmReal={2}", Placeholders.IsSparse(usm), new FileInfo(usm).Length, Placeholders.RealSize(usm)));
                 sb.AppendLine(string.Format("pckSparse={0} pckLen={1} pckReal={2}", Placeholders.IsSparse(pck), new FileInfo(pck).Length, Placeholders.RealSize(pck)));
+                sb.AppendLine(string.Format("pUsmSparse={0} pUsmLen={1} pUsmReal={2}", Placeholders.IsSparse(pUsm), new FileInfo(pUsm).Length, Placeholders.RealSize(pUsm)));
+                sb.AppendLine(string.Format("pPckSparse={0} pPckLen={1} pPckReal={2}", Placeholders.IsSparse(pPck), new FileInfo(pPck).Length, Placeholders.RealSize(pPck)));
                 string real = Path.Combine(sa, @"VideoAssets\StandaloneWindows64\real.usm");
                 File.WriteAllBytes(real, new byte[10]);
                 Placeholders.RemoveResult rr = Placeholders.RemoveAll(dataDir);
                 sb.AppendLine(string.Format("removed={0} skipped={1} failed={2}", rr.Removed, rr.Skipped, rr.Failed));
-                sb.AppendLine(string.Format("usmExistsAfter={0} pckExistsAfter={1} realStillExists={2}", File.Exists(usm), File.Exists(pck), File.Exists(real)));
+                sb.AppendLine(string.Format("usmExistsAfter={0} pckExistsAfter={1} pUsmExistsAfter={2} pPckExistsAfter={3} realStillExists={4}", File.Exists(usm), File.Exists(pck), File.Exists(pUsm), File.Exists(pPck), File.Exists(real)));
             }
             catch (Exception ex) { sb.AppendLine("ERR " + ex); }
             finally { try { Directory.Delete(tmp, true); } catch { } }

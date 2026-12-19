@@ -6,13 +6,22 @@
 
 > 非官方工具，与米哈游 / HoYoverse 无关。所有操作只涉及本地缓存与可选资源，不修改游戏逻辑。
 
-## 最新版本：v1.9
+## 最新版本：v2.0
 
-本次更新重点：**防重下占位**，专治「删了过场动画，一更新/进游戏又疯狂重下 20 多 GB」。
+本次更新重点：**补齐漏扫的 Persistent 补下载目录**，专治「用工具删了 CG，更新 / 修复后又被补下 20 GB 到另一个文件夹、工具还看不到」。
 
-### 防重下占位（v1.9 新增）
+### Persistent 补下载层也扫描、也清理（v2.0 新增）
 
-- 清理完成后，自动为被删且出现在资源清单 `res_versions_streaming` 里的过场动画（`.usm`）和语音包（`.pck`）创建同名的 **NTFS 稀疏占位文件**
+游戏更新、完整性校验或资源修复时，可能把缺失的过场 CG 补下载到 `YuanShen_Data\Persistent\VideoAssets\StandaloneWindows64`。旧版只扫 `StreamingAssets\VideoAssets\StandaloneWindows64`，这一层完全看不到。v2.0 起：
+
+- 同时扫描并清理两个目录：`StreamingAssets\VideoAssets\StandaloneWindows64` 和 `Persistent\VideoAssets\StandaloneWindows64`
+- 归类规则不变：`*_Boy.usm` → 男主分支、`*_Girl.usm` → 女主分支、不带性别后缀的 `Cs_*.usm` → 公共剧情动画、`Cs_Beyond*.usm` → 千星奇域资源
+- 两层同名文件按两份实际占盘分别累计，清理时一起删除
+- 自动占位除了 `res_versions_streaming`，还会读取 `res_versions_persist`：从 Persistent 删掉的 `.usm` / `.pck` 同样原地建 0 字节稀疏占位，「清除占位（回滚）」也覆盖这些路径
+
+### 防重下占位（v1.9 起）
+
+- 清理完成后，自动为被删且出现在资源清单 `res_versions_streaming` / `res_versions_persist` 里的过场动画（`.usm`）和语音包（`.pck`）创建同名的 **NTFS 稀疏占位文件**
 - 占位的文件名、逻辑大小与清单完全一致，但**实际占 0 字节**：游戏启动 / 更新校验时会认为文件还在，不会再把删掉的资源重新下载回来
 - 实测 7.3 版本有效：为缺失的 115 个过场动画 + 24 个千星奇域语音包建立占位（逻辑 22.10 GB，实际 0 字节），直接通过游戏内校验进入登录界面，310 个 `.usm` 无一被重下，磁盘剩余空间没有减少
 - 界面底部会显示当前占位数量和逻辑大小（如 `当前占位 139 个 · 逻辑 22.10 GB · 实际占 0 字节`）
@@ -36,8 +45,10 @@
 | 非当前语言的语音包（英 / 日 / 韩） | 最高 ~49 GB | 对应语种无配音；默认不勾，切语种时启动器会重下 |
 | 音游活动专用音频 | ~1.0 GB | 音游活动内无声；默认不勾 |
 | 游戏截图（你自己拍的） | 视数量 | 删了不可恢复；默认不勾 |
-| 过场动画分支（选删「荧」或「空」中另一性别） | ~17.5 GB | 另一分支剧情无动画，可用「游戏修复」补回 |
-| 公共剧情动画（男/女主共用，`Cs_*.usm`） | ~7.2 GB | 主线公共段、邀约、活动演出无动画；可用「游戏修复」补回 |
+| 过场动画分支（选删「荧」或「空」中另一性别） | 单层 ~19.7 GB，最多两层 | 另一分支剧情无动画，可用「游戏修复」补回 |
+| 公共剧情动画（男/女主共用，`Cs_*.usm`） | ~7.2 GB（每层） | 主线公共段、邀约、活动演出无动画；可用「游戏修复」补回 |
+
+注：以上 CG 相关项都会同时检查 `StreamingAssets` 和 `Persistent` 两层 `VideoAssets\StandaloneWindows64`。
 
 实测一台 142 GB 的完整安装，清理后为 117 GB。
 
@@ -60,13 +71,13 @@
 
 ## 下载
 
-**GitHub Releases（推荐）**：[v1.9](https://github.com/renzhenhuxi/genshin-slim/releases/tag/v1.9)
+**GitHub Releases（推荐）**：[v2.0](https://github.com/renzhenhuxi/genshin-slim/releases/tag/v2.0)
 
-- [GenshinSlim_Setup_v1.9.exe](https://github.com/renzhenhuxi/genshin-slim/releases/download/v1.9/GenshinSlim_Setup_v1.9.exe) —— 安装版（单文件安装包，可选安装位置、可选创建桌面/开始菜单快捷方式）
-- [GenshinSlim_Portable_v1.9.exe](https://github.com/renzhenhuxi/genshin-slim/releases/download/v1.9/GenshinSlim_Portable_v1.9.exe) —— 便携版，双击即用
+- [GenshinSlim_Setup_v2.0.exe](https://github.com/renzhenhuxi/genshin-slim/releases/download/v2.0/GenshinSlim_Setup_v2.0.exe) —— 安装版（单文件安装包，可选安装位置、可选创建桌面/开始菜单快捷方式）
+- [GenshinSlim_Portable_v2.0.exe](https://github.com/renzhenhuxi/genshin-slim/releases/download/v2.0/GenshinSlim_Portable_v2.0.exe) —— 便携版，双击即用
 
-仓库内也保留了文件：[dist/原神瘦身_Setup_v1.9.exe](dist/原神瘦身_Setup_v1.9.exe)、[dist/原神瘦身_v1.9.exe](dist/原神瘦身_v1.9.exe)。
-旧版 v1.0 安装包 / 便携 zip 保留在 `dist/` 里作历史对照
+仓库内也保留了文件：[dist/原神瘦身_Setup_v2.0.exe](dist/原神瘦身_Setup_v2.0.exe)、[dist/原神瘦身_v2.0.exe](dist/原神瘦身_v2.0.exe)。
+旧版 v1.9 / v1.0 安装包 / 便携 zip 保留在 `dist/` 里作历史对照
 
 程序未做数字签名，首次运行 Windows 可能提示「未知发布者」，点「更多信息 → 仍要运行」即可。
 介意二进制的话，`src/GenshinSlim.cs` 是完整源码，可自行审阅或编译。
@@ -91,7 +102,7 @@
 
 ```bat
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /platform:anycpu /optimize+ /codepage:65001 ^
-  /win32icon:installer\app.ico /out:dist\原神瘦身_v1.9.exe ^
+  /win32icon:installer\app.ico /out:dist\原神瘦身_v2.0.exe ^
   /r:System.dll /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
   src\GenshinSlim.cs
 ```
@@ -100,9 +111,9 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /platform
 
 ```bat
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /codepage:65001 ^
-  /win32icon:installer\setup.ico /out:dist\原神瘦身_Setup_v1.9.exe ^
+  /win32icon:installer\setup.ico /out:dist\原神瘦身_Setup_v2.0.exe ^
   /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
-  /resource:dist\原神瘦身_v1.9.exe,APPBIN /resource:docs\使用说明.txt,README ^
+  /resource:dist\原神瘦身_v2.0.exe,APPBIN /resource:docs\使用说明.txt,README ^
   src\Setup.cs
 ```
 
@@ -112,7 +123,9 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /codepage
 
 **删除后游戏白屏？** 用启动器的「游戏修复 / 校验文件完整性」补回，存档在云端不受影响。
 
-**更新后文件又回来了？** v1.9 起保持「删除后自动建占位文件」勾选即可避免；老版本或在别的电脑上会被启动器补齐缺失文件，需要重新跑一次工具。不要在启动器里点「游戏修复」，一修全部回来。
+**更新后文件又回来了？** v2.0 起会同时扫描 `StreamingAssets` 和 `Persistent` 两层视频目录，保持「删除后自动建占位文件」勾选即可避免；如果之前在启动器点过「游戏修复」，补下的 CG 可能落到 `Persistent\VideoAssets` 里，旧版看不到，重跑一次 v2.0 工具即可清理并补占位。不要在启动器里点「游戏修复」，一修全部回来。
+
+**文件夹里还能看到一堆 `_Girl.usm` / `_Boy.usm`，不是删了吗？** 那些是 0 字节占位空壳，文件名和“大小”列仍显示清单大小，右键属性看「占用空间」是 0 字节。不要手动删这些空壳；要清掉只能点「清除占位（回滚）」，之后游戏会重新补下。
 
 **点了清除占位，视频回来吗？** 不会。占位只是 0 字节空壳，清除后只是回到「文件缺失」状态，下次启动游戏/更新时游戏才会重新下载。
 
@@ -122,6 +135,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /codepage
 
 ## 更新日志
 
+- **v2.0**：补扫 `Persistent\VideoAssets\StandaloneWindows64` 补下载目录（CG 分支 / 公共剧情 / 千星 CG 两层一起统计、清理）；占位读取 `res_versions_persist`，Persistent 被删文件也原地建稀疏占位并可回滚
 - **v1.9**：新增防重下占位（清理后自动建 NTFS 稀疏占位，防游戏/启动器重下）、清除占位（回滚）按钮、占位状态显示、按实际占盘统计大小、顶部「启动原神」快捷按钮、修复无窗口僵尸进程误判
 - **v1.8**：公共剧情动画并入过场卡片；自动定位增强（注册表 / 各盘路径 / 5 层深度 / 移动硬盘 / 手选 3 层容错）
 - **v1.7**：新增「公共剧情动画（男/女主共用）」
