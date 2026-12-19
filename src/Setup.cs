@@ -1,7 +1,7 @@
 // 原神瘦身 安装程序（单文件、无需 Inno Setup）
-// 编译：csc /target:winexe /codepage:65001 /out:原神瘦身_Setup_v2.0.exe
+// 编译：csc /target:winexe /codepage:65001 /out:原神瘦身_Setup_v2.1.exe
 //        /win32icon:"favicon (1).ico"
-//        /resource:"原神瘦身_v2.0.exe",APPBIN /resource:"使用说明.txt",README
+//        /resource:"原神瘦身_v2.1.exe",APPBIN /resource:"使用说明.txt",README
 //        Setup.cs
 using System;
 using System.Drawing;
@@ -134,7 +134,7 @@ namespace SlimSetup
             RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppName);
             if (k == null) return;
             k.SetValue("DisplayName", AppName);
-            k.SetValue("DisplayVersion", "2.0");
+            k.SetValue("DisplayVersion", "2.1");
             k.SetValue("Publisher", "个人自制 · 非官方工具");
             k.SetValue("InstallLocation", dir);
             k.SetValue("DisplayIcon", appPath + ",0");

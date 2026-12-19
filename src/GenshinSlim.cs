@@ -16,7 +16,7 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("原神瘦身")]
 [assembly: System.Reflection.AssemblyDescription("清理原神 PC 客户端冗余文件（非官方工具）")]
 [assembly: System.Reflection.AssemblyProduct("原神瘦身")]
-[assembly: System.Reflection.AssemblyFileVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.0.0")]
 [assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
 
 namespace GenshinSlim
@@ -1060,9 +1060,10 @@ namespace GenshinSlim
             List<string> langDirs = new List<string>();
             try
             {
-                if (Directory.Exists(audioRoot))
+                foreach (string ar in new string[] { audioRoot, Path.Combine(per, "AudioAssets") })
                 {
-                    foreach (string d in Directory.GetDirectories(audioRoot))
+                    if (!Directory.Exists(ar)) continue;
+                    foreach (string d in Directory.GetDirectories(ar))
                     {
                         string dn = Path.GetFileName(d).ToLowerInvariant();
                         if (dn == "chinese" || dn == curLang) continue;
@@ -1081,22 +1082,27 @@ namespace GenshinSlim
             {
                 Item it = new Item();
                 it.Key = "langpack"; it.Title = "非当前语言的语音包";
-                it.Desc = "英/日/韩等语种配音，删了对应语种没声音；切语种时启动器会重新下载";
+                it.Desc = "英/日/韩等语种配音（StreamingAssets + Persistent 两层），删了对应语种没声音；切语种时启动器会重新下载";
                 it.Bytes = lpBytes; it.Count = lpCount; it.DefaultChecked = false;
                 it.Targets.AddRange(langDirs);
                 res.Items.Add(it);
             }
 
-            // 4 音游活动音频
-            string mg = Path.Combine(sa, @"AudioAssets\MusicGame");
-            long mb; int mc;
-            Measure(mg, out mb, out mc);
+            // 4 音游活动音频（StreamingAssets + Persistent 两层）
+            long mb = 0; int mc = 0;
+            List<string> mgDirs = new List<string>();
+            foreach (string mg in new string[] { Path.Combine(sa, @"AudioAssets\MusicGame"), Path.Combine(per, @"AudioAssets\MusicGame") })
+            {
+                long b; int c;
+                Measure(mg, out b, out c);
+                if (c > 0) { mb += b; mc += c; mgDirs.Add(mg); }
+            }
             {
                 Item it = new Item();
                 it.Key = "musicgame"; it.Title = "音游活动专用音频";
-                it.Desc = "只影响音游小游戏活动，相关活动内会没声音";
+                it.Desc = "只影响音游小游戏活动，相关活动内会没声音（两层一起统计）";
                 it.Bytes = mb; it.Count = mc; it.DefaultChecked = false;
-                if (mb > 0) it.Targets.Add(mg);
+                it.Targets.AddRange(mgDirs);
                 res.Items.Add(it);
             }
 

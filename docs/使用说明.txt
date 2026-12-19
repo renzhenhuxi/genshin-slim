@@ -17,13 +17,15 @@
   · 原神瘦身_Setup_v1.8.exe —— 安装版（对应 v1.8）
   · 原神瘦身_v1.9.exe     —— 免安装版（新增防重下占位 + 一键清除占位）
   · 原神瘦身_Setup_v1.9.exe —— 安装版（对应 v1.9）
-  · 原神瘦身_v2.0.exe     —— 免安装版（**建议用这个**：补下载目录 Persistent 也扫、也清理、也占位）
+  · 原神瘦身_v2.0.exe     —— 免安装版（补下载目录 Persistent 也扫、也清理、也占位）
   · 原神瘦身_Setup_v2.0.exe —— 安装版（对应 v2.0）
+  · 原神瘦身_v2.1.exe     —— 免安装版（**建议用这个**：在 v2.0 基础上，语音包 / 音游音频也覆盖 Persistent 层）
+  · 原神瘦身_Setup_v2.1.exe —— 安装版（对应 v2.1）
 
 想要桌面图标就用安装版，只想试试就直接双击 exe。
 
 【怎么用】
-1. 双击 原神瘦身_v2.0.exe。程序会自己找原神目录（注册表 + 常见路径 + 各固定盘搜索）。
+1. 双击 原神瘦身_v2.1.exe。程序会自己找原神目录（注册表 + 常见路径 + 各固定盘搜索）。
    找不到时点「浏览…」，选 Genshin Impact Game 文件夹，或它的上一级目录也行。
 2. 等扫描完，列表固定 5 项（另加下面的过场分支单选），每项都显示占用大小；
    已经删干净的项显示 0，不会被隐藏。
@@ -55,9 +57,11 @@
   StreamingAssets 与 Persistent 两个 VideoAssets\StandaloneWindows64 下的 Cs_Beyond*.usm、
   以及游戏根目录的 beyond_pkg_version 标记。不玩千星奇域的话主线、祈愿、战斗完全不受影响。
   ※ 千星奇域的玩法本体打包在 AssetBundles\blocks 里，和其他资源混在一起，切不出来。
-· 非当前语言的语音包：英/日/韩等语种配音目录。程序读 Persistent\audio_lang_14 判断当前语种，
+· 非当前语言的语音包：英/日/韩等语种配音目录。同时扫描 StreamingAssets\AudioAssets 和
+  Persistent\AudioAssets 两层。程序读 Persistent\audio_lang_14 判断当前语种，
   当前语种整个目录保留，只清别的语种。默认不勾。
-· 音游活动专用音频：只影响音游小游戏活动，活动内会没声音。默认不勾。
+· 音游活动专用音频：同时扫描 StreamingAssets\AudioAssets\MusicGame 和
+  Persistent\AudioAssets\MusicGame 两层；只影响音游小游戏活动，活动内会没声音。默认不勾。
 · 游戏截图：你自己拍的，删了不可恢复。默认不勾。
 · 公共剧情动画：不在上面的列表里，而是放在下方「过场动画分支」卡片里做成一个勾选项
   （和分支单选可同时用）。内容 = StreamingAssets 与 Persistent 两个 VideoAssets\
@@ -180,3 +184,13 @@
    res_versions_persist（Persistent）；从 Persistent 删掉的 usm / pck 也会原地建
    0 字节稀疏占位，「清除占位（回滚）」同样覆盖这些路径。
 3. 两层都为空或只有一层时，扫描结果与旧版一致。
+
+【v2.1 改了什么】
+1. 音频补下载层也纳入扫描和清理：
+   · 非当前语言的语音包：同时扫描 StreamingAssets\AudioAssets 和
+     Persistent\AudioAssets 两层语种目录；
+   · 音游活动专用音频：同时扫描 StreamingAssets\AudioAssets\MusicGame 和
+     Persistent\AudioAssets\MusicGame；
+   · 千星奇域 UGC 语音原本就覆盖两层，不变。
+2. Persistent\AudioAssets 里被删的 pck 同样按 res_versions_persist 原地建 0 字节占位，
+   「清除占位（回滚）」一样能清掉。
